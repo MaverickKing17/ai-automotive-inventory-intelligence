@@ -30,6 +30,20 @@ export function getQuantityOnOrder(productId: string, purchaseOrders: PurchaseOr
     }, 0);
 }
 
+export function getQuantityOnDraftOrApproved(
+  productId: string,
+  purchaseOrders: PurchaseOrder[]
+): number {
+  return purchaseOrders
+    .filter((po) => po.status === 'Draft' || po.status === 'Approved')
+    .reduce((sum, po) => {
+      const lineQty = po.lines
+        .filter((l) => l.productId === productId)
+        .reduce((lSum, l) => lSum + Math.max(0, l.orderedQty - l.receivedQty), 0);
+      return sum + lineQty;
+    }, 0);
+}
+
 export function getProductStockStatus(product: Product): StockHealthStatus {
   if (product.status === 'Archived') return 'Archived';
   if (product.quantityOnHand <= 0) return 'Out of Stock';
@@ -269,16 +283,16 @@ export function computeReplenishmentRecommendations(
     const forecast = forecastMap.get(product.id);
     const availableQuantity = getAvailableQuantity(product);
     const quantityOnOrder = getQuantityOnOrder(product.id, purchaseOrders);
+    const quantityDraftOrApproved = getQuantityOnDraftOrApproved(product.id, purchaseOrders);
     const effectivePosition = availableQuantity + quantityOnOrder;
     const leadTimeDays = supplier?.leadTimeDays ?? 3;
     const adu = forecast?.averageDailyUsage ?? 0;
-    const daysRemaining = forecast?.estimatedDaysRemaining ?? null;
+    const inboundDaysRemaining = forecast?.inboundAdjustedDaysRemaining ?? null;
 
     const belowReorder = effectivePosition <= product.reorderPoint;
-    const availableCritical = availableQuantity <= product.minStockThreshold;
-    const runwayRisk = daysRemaining !== null && daysRemaining <= leadTimeDays + 5;
+    const runwayRisk = inboundDaysRemaining !== null && inboundDaysRemaining < leadTimeDays + 7;
 
-    if (!belowReorder && !availableCritical && !runwayRisk) {
+    if (!belowReorder && !runwayRisk) {
       continue;
     }
 
@@ -287,7 +301,16 @@ export function computeReplenishmentRecommendations(
         ? product.maxStockLevel
         : Math.ceil(product.safetyStockLevel + adu * (leadTimeDays + 21));
 
-    const recommendedOrderQty = Math.max(1, targetStock - effectivePosition);
+    const rawOrderQty = targetStock - effectivePosition - quantityDraftOrApproved;
+    if (rawOrderQty <= 0) continue;
+
+    const isDiscreteUnit =
+      product.unitOfMeasure === 'Each' ||
+      product.unitOfMeasure === 'Set' ||
+      product.unitOfMeasure === 'Pair';
+    const recommendedOrderQty = isDiscreteUnit
+      ? Math.ceil(rawOrderQty)
+      : Math.round(rawOrderQty * 100) / 100;
 
     if (recommendedOrderQty <= 0) continue;
 
@@ -299,23 +322,21 @@ export function computeReplenishmentRecommendations(
     }
 
     const reasons: string[] = [];
-    if (product.quantityOnHand <= 0) {
-      reasons.push('Zero units physically on hand');
-    } else if (availableQuantity <= product.minStockThreshold) {
+    if (belowReorder) {
       reasons.push(
-        `Available stock (${availableQuantity}) is at or below minimum threshold (${product.minStockThreshold})`
+        `Effective position (${effectivePosition} = ${availableQuantity} avail + ${quantityOnOrder} on order) is at or below reorder point (${product.reorderPoint})`
       );
-    } else if (belowReorder) {
+    }
+    if (inboundDaysRemaining !== null && runwayRisk) {
       reasons.push(
-        `Effective inventory position (${effectivePosition} = ${availableQuantity} avail + ${quantityOnOrder} on order) is at or below reorder point (${product.reorderPoint})`
+        `Inbound-adjusted cover (${inboundDaysRemaining}d) is below ${leadTimeDays + 7}d threshold (${leadTimeDays}d lead + 7d)`
       );
     }
 
-    if (daysRemaining !== null && runwayRisk) {
-      reasons.push(
-        `Estimated ${daysRemaining} days of stock remaining vs. ${leadTimeDays}-day supplier lead time`
-      );
-    }
+    const arithmetic =
+      quantityDraftOrApproved > 0
+        ? `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − effective ${effectivePosition} − ${quantityDraftOrApproved} on draft/approved POs.`
+        : `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − effective ${effectivePosition}.`;
 
     recs.push({
       productId: product.id,
@@ -329,16 +350,18 @@ export function computeReplenishmentRecommendations(
       reservedQuantity: product.reservedQuantity,
       availableQuantity,
       quantityOnOrder,
+      quantityDraftOrApproved,
       effectivePosition,
       reorderPoint: product.reorderPoint,
       safetyStockLevel: product.safetyStockLevel,
       maxStockLevel: targetStock,
       averageDailyUsage: adu,
-      estimatedDaysRemaining: daysRemaining,
+      estimatedDaysRemaining: inboundDaysRemaining,
+      unitCostCad: product.purchaseCostCad,
       recommendedOrderQty,
       estimatedLineCostCad: Math.round(recommendedOrderQty * product.purchaseCostCad * 100) / 100,
       urgency,
-      rationale: `${reasons.join('; ')}. Target stock set to ${targetStock} ${product.unitOfMeasure}(s).`,
+      rationale: `${reasons.join('; ')}. ${arithmetic}`,
     });
   }
 
@@ -405,37 +428,61 @@ export function computeIntelligenceInsights(
       continue;
     }
 
-    // 2. Low Stock
+    // 2. Low Stock (or informational inbound-covered note)
     if (available <= product.reorderPoint) {
-      const targetOrder = Math.max(1, (product.maxStockLevel || product.reorderPoint * 2) - (available + onOrder));
-      const estOrderCost = targetOrder * product.purchaseCostCad;
-      insights.push({
-        id: `ins-low-${product.id}`,
-        category: 'Low Stock',
-        severity: available <= product.minStockThreshold ? 'critical' : 'warning',
-        productId: product.id,
-        sku: product.sku,
-        productName: product.name,
-        headline: `${product.sku} is below reorder threshold (${available} available)`,
-        whatDetected: `Available stock (${available}) is at or below the reorder point (${product.reorderPoint}).`,
-        whyItMatters:
-          forecast?.estimatedDaysRemaining !== null && forecast?.estimatedDaysRemaining !== undefined
-            ? `At recorded usage of ${forecast.averageDailyUsage}/day, available stock covers ~${forecast.estimatedDaysRemaining} day(s) vs. ${
-                supplier?.leadTimeDays ?? 3
-              }-day supplier lead time.`
-            : `Stock buffer has fallen below configured reorder point (${product.reorderPoint}); lead time is ${
-                supplier?.leadTimeDays ?? 3
-              } day(s).`,
-        supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · ROP: ${product.reorderPoint}`,
-        financialImpact: `Estimated replenishment to target max (${
-          product.maxStockLevel || product.reorderPoint * 2
-        }): $${estOrderCost.toFixed(2)} CAD pre-tax (${targetOrder} × $${product.purchaseCostCad.toFixed(2)}).`,
-        recommendedAction:
-          onOrder > 0
-            ? `${onOrder} unit(s) already on order. Monitor inbound delivery.`
-            : `Review and draft a purchase order via Replenishment.`,
-        metricValue: `${available} / ${product.reorderPoint} ROP`,
-      });
+      const effectivePosition = available + onOrder;
+      if (effectivePosition > product.reorderPoint) {
+        insights.push({
+          id: `ins-low-${product.id}`,
+          category: 'Low Stock',
+          severity: 'info',
+          productId: product.id,
+          sku: product.sku,
+          productName: product.name,
+          headline: `${product.sku} — Low available, covered by inbound stock`,
+          whatDetected: `Low available, covered by inbound stock (${available} available ≤ ${product.reorderPoint} ROP; ${onOrder} on order brings effective position to ${effectivePosition}).`,
+          whyItMatters: `Shelf available stock is below the reorder point (${product.reorderPoint}), but inbound supplier orders cover the gap.`,
+          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Effective: ${effectivePosition} · ROP: ${product.reorderPoint}`,
+          financialImpact: `${onOrder} unit(s) already on order; $0.00 CAD additional replenishment required.`,
+          recommendedAction: `Monitor ${onOrder} inbound unit(s) on open PO; no additional purchase order needed.`,
+          metricValue: 'Inbound covered',
+        });
+      } else {
+        const targetLevel = product.maxStockLevel || product.reorderPoint * 2;
+        const targetOrder = Math.max(0, targetLevel - effectivePosition);
+        const estOrderCost = targetOrder * product.purchaseCostCad;
+        insights.push({
+          id: `ins-low-${product.id}`,
+          category: 'Low Stock',
+          severity: available <= product.minStockThreshold ? 'critical' : 'warning',
+          productId: product.id,
+          sku: product.sku,
+          productName: product.name,
+          headline: `${product.sku} is below reorder threshold (${available} available)`,
+          whatDetected: `Effective position (${effectivePosition} = ${available} avail + ${onOrder} on order) is at or below the reorder point (${product.reorderPoint}).`,
+          whyItMatters:
+            forecast?.inboundAdjustedDaysRemaining !== null &&
+            forecast?.inboundAdjustedDaysRemaining !== undefined
+              ? `At recorded usage of ${forecast.averageDailyUsage}/day, inbound-adjusted stock covers ~${forecast.inboundAdjustedDaysRemaining} day(s) vs. ${
+                  supplier?.leadTimeDays ?? 3
+                }-day supplier lead time.`
+              : `Stock buffer has fallen below configured reorder point (${product.reorderPoint}); lead time is ${
+                  supplier?.leadTimeDays ?? 3
+                } day(s).`,
+          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · ROP: ${product.reorderPoint}`,
+          financialImpact:
+            targetOrder > 0
+              ? `Estimated replenishment to target max (${targetLevel}): $${estOrderCost.toFixed(
+                  2
+                )} CAD pre-tax (${targetOrder} × $${product.purchaseCostCad.toFixed(2)}).`
+              : `Effective position (${effectivePosition}) already meets target max (${targetLevel}); $0.00 CAD additional replenishment needed.`,
+          recommendedAction:
+            onOrder > 0
+              ? `${onOrder} unit(s) already on order; review remaining gap via Replenishment.`
+              : `Review and draft a purchase order via Replenishment.`,
+          metricValue: `${available} / ${product.reorderPoint} ROP`,
+        });
+      }
     }
 
     // 3. Excess Inventory
@@ -609,6 +656,10 @@ export function computeInventoryAlerts(
     const supplier = supplierMap.get(product.supplierId);
     const available = getAvailableQuantity(product);
     const onOrder = getQuantityOnOrder(product.id, purchaseOrders);
+    const effectivePosition = available + onOrder;
+    if (status === 'Low Stock' && effectivePosition > product.reorderPoint) {
+      continue;
+    }
     const recentMovements = movements
       .filter((m) => m.productId === product.id)
       .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime())
@@ -717,8 +768,14 @@ export function computeDashboardMetrics(
 
     const status = getProductStockStatus(p);
     if (status === 'Out of Stock') outOfStockCount++;
-    else if (status === 'Low Stock') lowStockCount++;
-    else if (status === 'Excess Stock') excessStockCount++;
+    else if (status === 'Low Stock') {
+      const effectivePos = getAvailableQuantity(p) + getQuantityOnOrder(p.id, purchaseOrders);
+      if (effectivePos <= p.reorderPoint) {
+        lowStockCount++;
+      } else {
+        healthyCount++;
+      }
+    } else if (status === 'Excess Stock') excessStockCount++;
     else if (status === 'Healthy') healthyCount++;
 
     const prev = catMap.get(p.category) ?? { valueCad: 0, units: 0 };

@@ -306,12 +306,14 @@ export interface ReplenishmentRecommendation {
   reservedQuantity: number;
   availableQuantity: number;
   quantityOnOrder: number;
+  quantityDraftOrApproved: number;
   effectivePosition: number;
   reorderPoint: number;
   safetyStockLevel: number;
   maxStockLevel: number;
   averageDailyUsage: number;
   estimatedDaysRemaining: number | null;
+  unitCostCad: number;
   recommendedOrderQty: number;
   estimatedLineCostCad: number;
   urgency: 'Critical' | 'Recommended' | 'Watch';
