@@ -102,7 +102,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
   );
 
   const filteredAlerts = useMemo(
-    () => (alertTab === 'ALL' ? alerts : alerts.filter((a) => a.alertType === alertTab)),
+    () => (alertTab === 'ALL' ? alerts : alerts.filter((a) => a.badges.includes(alertTab))),
     [alerts, alertTab]
   );
 
@@ -288,10 +288,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             title={metrics.turnoverMethodologyNote}
           >
             {metrics.periodTurnoverRatio !== null
-              ? `Period: ${metrics.periodTurnoverRatio}× (COGS ÷ Avg Inv) · Slow: ${formatCad(
+              ? `Period: ${metrics.periodTurnoverRatio}× (COGS ÷ Avg Inv) · Slow (90d+ no usage): ${formatCad(
                   metrics.slowMovingValueCad
                 )}`
-              : `Slow-moving (90d+): ${formatCad(metrics.slowMovingValueCad)}`}
+              : `Slow-moving (90d+ no usage): ${formatCad(metrics.slowMovingValueCad)}`}
           </div>
         </div>
       </div>
@@ -429,10 +429,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         ) : (
           <div className="divide-y divide-[#1E2532]">
             {filteredAlerts.map((alert) => {
-              const typeColor =
-                alert.alertType === 'Out of Stock'
+              const badgeColor = (b: 'Out of Stock' | 'Low Stock' | 'Excess Stock') =>
+                b === 'Out of Stock'
                   ? 'text-rose-400'
-                  : alert.alertType === 'Low Stock'
+                  : b === 'Low Stock'
                   ? 'text-amber-400'
                   : 'text-cyan-400';
 
@@ -445,7 +445,12 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                   <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-4">
                     <div className="space-y-2 flex-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                        <span className={`font-semibold ${typeColor}`}>{alert.alertType}</span>
+                        {alert.badges.map((badge, idx) => (
+                          <React.Fragment key={badge}>
+                            {idx > 0 && <span className="text-slate-600">+</span>}
+                            <span className={`font-semibold ${badgeColor(badge)}`}>{badge}</span>
+                          </React.Fragment>
+                        ))}
                         <span className="text-slate-600">·</span>
                         <span className="font-mono text-cyan-400">{alert.product.sku}</span>
                         <span className="font-semibold text-slate-100">{alert.product.name}</span>
@@ -463,10 +468,16 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         </div>
                         <div>
                           <div className="text-[10px] text-slate-500 font-sans">
-                            {alert.alertType === 'Excess Stock' ? 'Max Stock Level' : 'Reorder Point'}
+                            {alert.badges.includes('Low Stock') && alert.badges.includes('Excess Stock')
+                              ? 'Reorder Point / Max Stock'
+                              : alert.alertType === 'Excess Stock'
+                              ? 'Max Stock Level'
+                              : 'Reorder Point'}
                           </div>
                           <div className="text-slate-200">
-                            {alert.alertType === 'Excess Stock'
+                            {alert.badges.includes('Low Stock') && alert.badges.includes('Excess Stock')
+                              ? `${alert.product.reorderPoint} ROP / ${alert.product.maxStockLevel} max`
+                              : alert.alertType === 'Excess Stock'
                               ? `${alert.product.maxStockLevel} max`
                               : `${alert.product.reorderPoint} ROP (Min ${alert.product.minStockThreshold})`}
                           </div>
@@ -532,7 +543,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         <ArrowLeftRight className="w-3 h-3" />
                         Move
                       </button>
-                      {alert.alertType !== 'Excess Stock' && (
+                      {!alert.badges.includes('Excess Stock') && (
                         <button
                           type="button"
                           disabled={!can('CREATE_PO')}
@@ -685,7 +696,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
               <div>
                 <div className="font-medium text-slate-100">Inspect Slow-Moving & Alerts</div>
                 <div className="text-slate-400 mt-0.5">
-                  {formatCad(metrics.slowMovingValueCad)} dormant 90+ days
+                  {formatCad(metrics.slowMovingValueCad)} dormant 90+ days without consumption
                 </div>
               </div>
               <PackageX className="w-4 h-4 text-amber-400 shrink-0" />

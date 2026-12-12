@@ -33,7 +33,7 @@ export const ReportsPage: React.FC = () => {
   const slowMovingItems = useMemo(() => {
     const prodMap = new Map(visibleProducts.map((p) => [p.id, p]));
     return forecasts
-      .filter((f) => f.daysSinceLastMovement !== null && f.daysSinceLastMovement >= 90)
+      .filter((f) => f.daysDormant !== null && f.daysDormant >= 90)
       .map((f) => {
         const p = prodMap.get(f.productId)!;
         return {
@@ -42,7 +42,7 @@ export const ReportsPage: React.FC = () => {
           category: p.category,
           onHand: p.quantityOnHand,
           valueCad: p.quantityOnHand * p.purchaseCostCad,
-          daysDormant: f.daysSinceLastMovement ?? 0,
+          daysDormant: f.daysDormant ?? 0,
         };
       });
   }, [forecasts, visibleProducts]);
@@ -248,7 +248,7 @@ export const ReportsPage: React.FC = () => {
       <div className="bg-[#12161E] border border-[#222936] rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[#222936] flex items-center justify-between">
           <h2 className="text-sm font-display font-semibold text-slate-100">
-            Slow-Moving & Obsolescence Exposure (90+ Days Dormant)
+            Slow-Moving & Long-Dormant Exposure (90+ Days Without Consumption)
           </h2>
           <span className="text-xs font-mono text-amber-400">
             {formatCad(metrics90.slowMovingValueCad)} CAD Tied Up
@@ -270,7 +270,7 @@ export const ReportsPage: React.FC = () => {
               {slowMovingItems.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 text-center text-slate-500">
-                    No SKUs have exceeded 90 days without stock movement.
+                    No SKUs with stock on hand have exceeded 90 days without repair consumption.
                   </td>
                 </tr>
               ) : (

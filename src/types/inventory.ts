@@ -265,6 +265,10 @@ export interface ProductForecast {
   seasonalNote: string | null;
   lastMovementDate: string | null;
   daysSinceLastMovement: number | null;
+  lastConsumptionDate: string | null;
+  daysSinceLastConsumption: number | null;
+  daysDormant: number | null;
+  dormancyBasis: 'consumption' | 'receipt' | 'creation' | null;
 }
 
 export type IntelligenceInsightSeverity = 'critical' | 'warning' | 'info';
@@ -274,6 +278,7 @@ export type IntelligenceCategory =
   | 'Low Stock'
   | 'Excess Inventory'
   | 'Slow-Moving'
+  | 'Long-Dormant Stock'
   | 'Unusual Consumption'
   | 'Inventory Discrepancy'
   | 'Obsolescence Risk';

@@ -14,7 +14,7 @@ import {
 import { useInventoryStore } from '../context/InventoryStore';
 import { formatCad, formatDateCA } from '../data/canadianConfig';
 import { downloadTextFile, exportProductsToCsv } from '../services/csvUtils';
-import { getAvailableQuantity, getProductStockStatus } from '../services/inventoryEngine';
+import { getAvailableQuantity, getProductStockStatuses } from '../services/inventoryEngine';
 import { PartCategory, Product, StockHealthStatus } from '../types/inventory';
 
 interface InventoryLedgerPageProps {
@@ -88,9 +88,9 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
     const q = search.trim().toLowerCase();
     return visibleProducts
       .filter((p) => {
-        const status = getProductStockStatus(p);
-        if (statusFilter === 'ALL' && status === 'Archived') return false;
-        if (statusFilter !== 'ALL' && status !== statusFilter) return false;
+        const statuses = getProductStockStatuses(p);
+        if (statusFilter === 'ALL' && statuses.includes('Archived')) return false;
+        if (statusFilter !== 'ALL' && !statuses.includes(statusFilter)) return false;
         if (categoryFilter !== 'ALL' && p.category !== categoryFilter) return false;
         if (!q) return true;
         return (
@@ -364,7 +364,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                   filtered.map((p) => {
                     const available = getAvailableQuantity(p);
                     const onOrder = getOnOrderQty(p.id);
-                    const status = getProductStockStatus(p);
+                    const statuses = getProductStockStatuses(p);
                     const isSelected = selectedProduct?.id === p.id;
                     return (
                       <tr
@@ -405,9 +405,17 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                           {formatCad(p.purchaseCostCad)}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
-                          <span className={`font-medium ${statusTone(status)}`}>{status}</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {statuses.map((st, idx) => (
+                              <React.Fragment key={st}>
+                                {idx > 0 && <span className="text-slate-600">+</span>}
+                                <span className={`font-medium ${statusTone(st)}`}>{st}</span>
+                              </React.Fragment>
+                            ))}
+                          </div>
                           <div className="text-[10px] font-mono text-slate-500">
                             ROP {p.reorderPoint} · Min {p.minStockThreshold}
+                            {statuses.includes('Excess Stock') ? ` · Max ${p.maxStockLevel}` : ''}
                           </div>
                         </td>
                         <td

@@ -24,15 +24,15 @@ const EXAMPLE_QUESTIONS = [
   'Which items have unusually high stock levels?',
 ];
 
-const INSIGHT_CATEGORIES: (IntelligenceCategory | 'ALL')[] = [
+const BASE_INSIGHT_CATEGORIES: (IntelligenceCategory | 'ALL')[] = [
   'ALL',
   'Out of Stock',
   'Low Stock',
   'Excess Inventory',
   'Slow-Moving',
+  'Long-Dormant Stock',
   'Unusual Consumption',
   'Inventory Discrepancy',
-  'Obsolescence Risk',
 ];
 
 export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }) => {
@@ -69,6 +69,13 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
       ),
     [visibleProducts, state.movements, state.suppliers, state.purchaseOrders]
   );
+
+  const insightCategories = useMemo<(IntelligenceCategory | 'ALL')[]>(() => {
+    const hasExtendedReview = insights.some((i) => i.category === 'Obsolescence Risk');
+    return hasExtendedReview
+      ? [...BASE_INSIGHT_CATEGORIES, 'Obsolescence Risk']
+      : BASE_INSIGHT_CATEGORIES;
+  }, [insights]);
 
   const filteredInsights = useMemo(
     () =>
@@ -122,6 +129,8 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             avgDailyUsage: f?.averageDailyUsage ?? 0,
             estDaysRemaining: f?.estimatedDaysRemaining ?? null,
             daysSinceLastMovement: f?.daysSinceLastMovement ?? null,
+            daysSinceLastConsumption: f?.daysSinceLastConsumption ?? null,
+            daysDormant: f?.daysDormant ?? null,
             forecastConfidence: f?.confidence ?? 'Unavailable',
           };
         }),
@@ -157,19 +166,25 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
         'Recommendation: Open the Replenishment module to review supplier lead-time quantities and draft purchase orders for human approval.';
     } else if (q.includes('90') || q.includes('moved') || q.includes('slow') || q.includes('dormant')) {
       const dormant = forecasts.filter(
-        (f) => f.daysSinceLastMovement !== null && f.daysSinceLastMovement >= 90
+        (f) => f.daysDormant !== null && f.daysDormant >= 90
       );
       facts =
         dormant.length === 0
-          ? 'All active SKUs have recorded movement within the past 90 days.'
+          ? 'All active SKUs with stock on hand have recorded repair consumption (or initial receipt) within the past 90 days.'
           : dormant
               .map(
                 (f) =>
-                  `- ${f.sku} (${f.productName}): ${f.daysSinceLastMovement} days since last movement, ${f.availableQuantity} available.`
+                  `- ${f.sku} (${f.productName}): ${f.daysDormant} days without repair consumption (${
+                    f.dormancyBasis === 'consumption'
+                      ? 'since last consumption'
+                      : f.dormancyBasis === 'receipt'
+                      ? 'since receipt, never consumed'
+                      : 'since creation, never consumed'
+                  }), ${f.availableQuantity} available.`
               )
               .join('\n');
       estimates =
-        'Recommendation: Review dormant items for supplier RMA return or reduce maxStockLevel targets.';
+        'Recommendation: Review items dormant 90+ days without consumption for booked-vehicle demand, supplier RMA eligibility, or maxStockLevel reduction.';
     } else if (q.includes('highest') || q.includes('consumption') || q.includes('top')) {
       const top = [...forecasts]
         .sort((a, b) => b.totalConsumedInWindow - a.totalConsumedInWindow)
@@ -395,12 +410,33 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             aria-label="Filter intelligence insights"
             className="bg-[#12161E] border border-[#222936] rounded-md px-3 py-2 text-xs text-slate-200"
           >
-            {INSIGHT_CATEGORIES.map((c) => (
+            {insightCategories.map((c) => (
               <option key={c} value={c}>
                 {c === 'ALL' ? 'All Intelligence Categories' : c}
               </option>
             ))}
           </select>
+        </div>
+
+        {/* Visible Rule Thresholds & Detection Definitions */}
+        <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 space-y-2 text-xs">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+            Deterministic Detection Rules & Thresholds
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-6 gap-y-1.5 text-[11px] text-slate-300 leading-relaxed">
+            <div>
+              <span className="font-semibold text-cyan-300">Excess Inventory:</span>{' '}
+              On Hand &gt; Max Stock; shows days of cover at 90d ADU, Reserved &amp; On Order. Reorder pause only when cover &gt; 90d or 0 ADU; cover &lt; 45d is informational.
+            </div>
+            <div>
+              <span className="font-semibold text-amber-300">Slow-Moving &amp; Long-Dormant:</span>{' '}
+              Stock on hand with ≥ 90d since last repair consumption (or receipt/creation if never consumed). 105–179d = Long-Dormant Stock; ≥ 180d triggers an extended-dormancy review prompt (not a write-off determination).
+            </div>
+            <div>
+              <span className="font-semibold text-amber-300">Unusual Consumption:</span>{' '}
+              Emergence from zero = 0 units in prior 60d and ≥ 5 units in last 7d. Ratio surge = 7d rate ≥ 2.2× prior 60d rate with ≥ 6 units in prior 60d and ≥ 3 units in last 7d.
+            </div>
+          </div>
         </div>
 
         {filteredInsights.length === 0 ? (
