@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
 import { NavSection } from '../../types/inventory';
+import { SiteFooter } from './SiteFooter';
 
 interface AppShellProps {
   activeNav: NavSection;
@@ -262,6 +263,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </div>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">{children}</main>
+        <SiteFooter onNavigate={onNavigate} />
       </div>
     </div>
   );
