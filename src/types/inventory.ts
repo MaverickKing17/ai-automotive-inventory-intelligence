@@ -153,6 +153,8 @@ export interface Product {
 export type StockMovementType =
   | 'PURCHASE_RECEIVED'
   | 'REPAIR_CONSUMED'
+  | 'STOCK_RESERVATION'
+  | 'RESERVATION_RELEASE'
   | 'SUPPLIER_RETURN'
   | 'CUSTOMER_RETURN'
   | 'INVENTORY_TRANSFER'
@@ -171,6 +173,8 @@ export interface StockMovement {
   absoluteQuantity: number;
   previousOnHand: number;
   newOnHand: number;
+  previousReserved?: number;
+  newReserved?: number;
   unitCostCad: number;
   occurredAt: string;
   userId: string;
@@ -247,6 +251,7 @@ export interface ProductForecast {
   availableQuantity: number;
   quantityOnOrder: number;
   observationDays: number;
+  historySpanDays: number;
   consumptionEvents: number;
   totalConsumedInWindow: number;
   averageDailyUsage: number;
@@ -279,8 +284,10 @@ export interface IntelligenceInsight {
   sku: string;
   productName: string;
   headline: string;
-  explanation: string;
-  recordedBasis: string;
+  whatDetected: string;
+  whyItMatters: string;
+  supportingData: string;
+  financialImpact: string;
   recommendedAction: string;
   metricValue: string;
 }
@@ -293,6 +300,8 @@ export interface ReplenishmentRecommendation {
   supplierId: string;
   supplierName: string;
   leadTimeDays: number;
+  currentStock: number;
+  reservedQuantity: number;
   availableQuantity: number;
   quantityOnOrder: number;
   effectivePosition: number;

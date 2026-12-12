@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   ArrowLeftRight,
@@ -17,6 +17,11 @@ import { getAvailableQuantity, getProductStockStatus } from '../services/invento
 import { PartCategory, Product, StockHealthStatus } from '../types/inventory';
 
 interface InventoryLedgerPageProps {
+  presetFilter?: {
+    statusFilter: StockHealthStatus | 'ALL';
+    productId: string | null;
+    nonce: number;
+  } | null;
   onAddProduct: () => void;
   onEditProduct: (product: Product) => void;
   onRecordMovementFor: (productId: string) => void;
@@ -49,6 +54,7 @@ const STATUS_FILTERS: (StockHealthStatus | 'ALL')[] = [
 type SortKey = 'name' | 'sku' | 'onHand' | 'available' | 'value';
 
 export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
+  presetFilter,
   onAddProduct,
   onEditProduct,
   onRecordMovementFor,
@@ -62,6 +68,14 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!presetFilter) return;
+    setStatusFilter(presetFilter.statusFilter);
+    setCategoryFilter('ALL');
+    setSearch('');
+    setSelectedProductId(presetFilter.productId ?? null);
+  }, [presetFilter?.nonce]);
 
   const supplierMap = useMemo(
     () => new Map(state.suppliers.map((s) => [s.id, s])),
@@ -237,6 +251,19 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
               </option>
             ))}
           </select>
+
+          {statusFilter !== 'ALL' && (
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter('ALL');
+                setSelectedProductId(null);
+              }}
+              className="px-3 py-2 rounded-md text-xs font-medium border border-[#2D3648] bg-[#161B25] text-cyan-300 hover:border-cyan-500/50 whitespace-nowrap"
+            >
+              Clear Filter ({filtered.length})
+            </button>
+          )}
         </div>
       </div>
 

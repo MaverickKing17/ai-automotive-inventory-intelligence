@@ -14,6 +14,8 @@ const TYPE_FILTERS: (StockMovementType | 'ALL')[] = [
   'ALL',
   'PURCHASE_RECEIVED',
   'REPAIR_CONSUMED',
+  'STOCK_RESERVATION',
+  'RESERVATION_RELEASE',
   'SUPPLIER_RETURN',
   'CUSTOMER_RETURN',
   'INVENTORY_TRANSFER',
@@ -224,11 +226,24 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
                           {m.quantityDelta > 0
                             ? `+${m.quantityDelta}`
                             : m.quantityDelta === 0
-                            ? `Transfer (${m.absoluteQuantity})`
+                            ? m.type === 'STOCK_RESERVATION'
+                              ? `Reserve (${m.absoluteQuantity})`
+                              : m.type === 'RESERVATION_RELEASE'
+                              ? `Release (${m.absoluteQuantity})`
+                              : `Transfer (${m.absoluteQuantity})`
                             : m.quantityDelta}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                          {m.previousOnHand} → <strong className="text-slate-100">{m.newOnHand}</strong>
+                          <div>
+                            {m.previousOnHand} → <strong className="text-slate-100">{m.newOnHand}</strong>
+                          </div>
+                          {m.previousReserved !== undefined &&
+                            m.newReserved !== undefined &&
+                            m.previousReserved !== m.newReserved && (
+                              <div className="text-[10px] text-amber-300/90">
+                                Res {m.previousReserved} → {m.newReserved}
+                              </div>
+                            )}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
                           {formatCad(valueImpact)}

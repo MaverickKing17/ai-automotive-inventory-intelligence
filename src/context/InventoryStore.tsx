@@ -225,8 +225,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ? {
                 ...p,
                 ...patch,
-                // Ledger integrity: never silently overwrite quantityOnHand via generic edit
+                // Ledger integrity: never silently overwrite quantityOnHand or reservedQuantity via generic edit
                 quantityOnHand: p.quantityOnHand,
+                reservedQuantity: p.reservedQuantity,
                 updatedAt: nowIso,
               }
             : p

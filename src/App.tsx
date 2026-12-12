@@ -15,7 +15,7 @@ import { ReportsPage } from './pages/ReportsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { StockMovementsPage } from './pages/StockMovementsPage';
 import { SuppliersPage } from './pages/SuppliersPage';
-import { NavSection, Product, PurchaseOrder } from './types/inventory';
+import { NavSection, Product, PurchaseOrder, StockHealthStatus } from './types/inventory';
 
 function WorkspaceRouter() {
   const [activeNav, setActiveNav] = useState<NavSection>('overview');
@@ -32,6 +32,12 @@ function WorkspaceRouter() {
   const [poSeedSupplierId, setPoSeedSupplierId] = useState<string | undefined>(undefined);
   const [poSeedLines, setPoSeedLines] = useState<DraftPoLineSeed[] | undefined>(undefined);
   const [poSeedSource, setPoSeedSource] = useState<PurchaseOrder['source']>('Manual');
+
+  const [inventoryPreset, setInventoryPreset] = useState<{
+    statusFilter: StockHealthStatus | 'ALL';
+    productId: string | null;
+    nonce: number;
+  } | null>(null);
 
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
@@ -62,6 +68,14 @@ function WorkspaceRouter() {
     setPoSeedLines(lines);
     setPoSeedSource('Replenishment Recommendation');
     setPoModalOpen(true);
+  };
+
+  const openFilteredInventory = (
+    statusFilter: StockHealthStatus | 'ALL',
+    productId: string | null = null
+  ) => {
+    setInventoryPreset({ statusFilter, productId, nonce: Date.now() });
+    setActiveNav('inventory');
   };
 
   return (
@@ -98,9 +112,17 @@ function WorkspaceRouter() {
         </div>
       )}
 
-      {activeNav === 'overview' && <OverviewDashboardPage onNavigate={setActiveNav} />}
+      {activeNav === 'overview' && (
+        <OverviewDashboardPage
+          onNavigate={setActiveNav}
+          onOpenFilteredInventory={openFilteredInventory}
+          onOpenRecordMovement={openRecordMovement}
+          onCreateDraftPo={openCreatePoFromReplenishment}
+        />
+      )}
       {activeNav === 'inventory' && (
         <InventoryLedgerPage
+          presetFilter={inventoryPreset}
           onAddProduct={openAddProduct}
           onEditProduct={openEditProduct}
           onRecordMovementFor={(pid) => openRecordMovement(pid)}

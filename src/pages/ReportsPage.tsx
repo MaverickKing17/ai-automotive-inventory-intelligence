@@ -105,18 +105,32 @@ export const ReportsPage: React.FC = () => {
         </div>
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
-          <div className="text-xs text-slate-400">90-Day Repair Parts Consumption</div>
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>90-Day Repair Parts COGS & Turnover</span>
+            <span
+              className={`font-mono text-[11px] font-semibold ${
+                metrics90.turnoverStatus === 'Computed'
+                  ? 'text-emerald-400'
+                  : metrics90.turnoverStatus === 'Preliminary'
+                  ? 'text-amber-400'
+                  : 'text-slate-500'
+              }`}
+            >
+              {metrics90.turnoverStatus}
+            </span>
+          </div>
           <div className="text-2xl font-mono font-semibold tabular-nums text-cyan-400">
             {formatCad(metrics90.cogsInRangeCad)}
           </div>
           <div className="text-xs text-slate-400 font-mono">
-            Annualized Turn: {metrics90.annualizedTurnover ?? 'N/A'}×
+            Period Turn: {metrics90.periodTurnoverRatio ?? 'Unavailable'}× · Annualized:{' '}
+            {metrics90.annualizedTurnover !== null ? `${metrics90.annualizedTurnover}×` : 'Unavailable'}
           </div>
         </div>
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
           <div className="text-xs text-slate-400">
-            Active PO Commitments ({state.settings.taxConfig.province} Tax)
+            Active PO Commitments ({state.settings.taxConfig.label})
           </div>
           <div className="text-2xl font-mono font-semibold tabular-nums text-amber-300">
             {formatCad(poTaxSummary.grandTotal)}
@@ -124,6 +138,62 @@ export const ReportsPage: React.FC = () => {
           <div className="text-xs text-slate-400 font-mono">
             Pre-tax {formatCad(poTaxSummary.preTax)} · Tax {formatCad(poTaxSummary.taxPaid)}
           </div>
+        </div>
+      </div>
+
+      {/* Turnover Methodology Transparency Card */}
+      <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#222936] pb-3">
+          <div>
+            <h2 className="text-sm font-display font-semibold text-slate-100">
+              Inventory Turnover Calculation & Period Documentation
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Formula: Cost of Goods Consumed (Repair Consumption + Write-Offs) ÷ Average Inventory Value for the corresponding 90-day period.
+            </p>
+          </div>
+          <span
+            className={`text-xs font-mono font-semibold ${
+              metrics90.turnoverStatus === 'Computed'
+                ? 'text-emerald-400'
+                : metrics90.turnoverStatus === 'Preliminary'
+                ? 'text-amber-400'
+                : 'text-slate-400'
+            }`}
+          >
+            Status: {metrics90.turnoverStatus}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs font-mono tabular-nums">
+          <div>
+            <div className="text-slate-400 font-sans">Beginning Value (90d ago)</div>
+            <div className="text-slate-100 text-sm font-semibold mt-0.5">
+              {formatCad(metrics90.beginningInventoryValueCad)}
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400 font-sans">Ending Value (Current)</div>
+            <div className="text-slate-100 text-sm font-semibold mt-0.5">
+              {formatCad(metrics90.totalInventoryValueCad)}
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400 font-sans">Average Inventory Value</div>
+            <div className="text-cyan-300 text-sm font-semibold mt-0.5">
+              {formatCad(metrics90.averageInventoryValueCad)}
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400 font-sans">90-Day COGS Consumed</div>
+            <div className="text-slate-100 text-sm font-semibold mt-0.5">
+              {formatCad(metrics90.cogsInRangeCad)}
+            </div>
+          </div>
+        </div>
+
+        <div className="text-xs font-mono text-slate-400 bg-[#0B0E13] border border-[#1E2532] rounded px-3 py-2">
+          {metrics90.turnoverMethodologyNote}
         </div>
       </div>
 

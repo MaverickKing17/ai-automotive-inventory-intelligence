@@ -150,7 +150,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               {editingProduct
-                ? 'Quantity on hand is protected and can only change through Stock Movements.'
+                ? 'On-hand and reserved quantities are protected and can only change through Stock Movements.'
                 : 'Register a physical SKU into the shop inventory ledger.'}
             </p>
           </div>
@@ -350,15 +350,18 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
               </div>
 
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Reserved Qty</label>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  {editingProduct ? 'Reserved (Locked)' : 'Opening Reserved'}
+                </label>
                 <input
                   type="number"
                   min={0}
+                  disabled={Boolean(editingProduct)}
                   value={form.reservedQuantity}
                   onChange={(e) =>
                     setForm({ ...form, reservedQuantity: Math.max(0, Number(e.target.value)) })
                   }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-50"
                 />
               </div>
 

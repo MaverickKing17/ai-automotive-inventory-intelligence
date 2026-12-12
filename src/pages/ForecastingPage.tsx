@@ -142,13 +142,12 @@ export const ForecastingPage: React.FC = () => {
               <tr className="bg-[#171C26] border-b border-[#222936] text-[11px] font-medium text-slate-400">
                 <th className="py-3 px-4">SKU / Part</th>
                 <th className="py-3 px-3 text-right">Available</th>
-                <th className="py-3 px-3 text-right">Consumed ({windowDays}d)</th>
-                <th className="py-3 px-3 text-right">Avg Daily</th>
-                <th className="py-3 px-3 text-right">Avg Monthly</th>
+                <th className="py-3 px-3">Historical Data Period</th>
+                <th className="py-3 px-3 text-right">Avg Daily / Monthly</th>
                 <th className="py-3 px-3 text-right">Est. Days Left</th>
-                <th className="py-3 px-3">Projected Stockout</th>
+                <th className="py-3 px-3">Expected Shortage Date</th>
                 <th className="py-3 px-3">Confidence</th>
-                <th className="py-3 px-4">Data Quality & Seasonal Context</th>
+                <th className="py-3 px-4">Data Limitations & Context</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E2532]">
@@ -156,22 +155,26 @@ export const ForecastingPage: React.FC = () => {
                 <tr key={f.productId} className="hover:bg-[#171C26]">
                   <td className="py-3 px-4">
                     <div className="font-mono text-[11px] text-cyan-400">{f.sku}</div>
-                    <div className="text-slate-100 font-medium line-clamp-1 max-w-[220px]">
+                    <div className="text-slate-100 font-medium line-clamp-1 max-w-[210px]">
                       {f.productName}
                     </div>
                   </td>
                   <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
                     {f.availableQuantity}
                   </td>
-                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300">
-                    {f.totalConsumedInWindow}{' '}
-                    <span className="text-slate-500">({f.consumptionEvents}x)</span>
+                  <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                    <div>
+                      {f.observationDays}d basis · {f.totalConsumedInWindow} used ({f.consumptionEvents}x)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {f.historySpanDays > 0
+                        ? `${f.historySpanDays}d active history span`
+                        : 'No consumption history'}
+                    </div>
                   </td>
-                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200">
-                    {f.averageDailyUsage.toFixed(2)}/d
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200">
-                    {f.averageMonthlyUsage.toFixed(1)}/mo
+                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                    <div>{f.averageDailyUsage.toFixed(2)}/d</div>
+                    <div className="text-[11px] text-slate-400">{f.averageMonthlyUsage.toFixed(1)}/mo</div>
                   </td>
                   <td
                     className={`py-3 px-3 text-right font-mono tabular-nums font-semibold ${
@@ -209,7 +212,7 @@ export const ForecastingPage: React.FC = () => {
                     )}
                     {!f.dataQualityWarning && !f.seasonalNote && (
                       <span className="text-slate-500">
-                        Sufficient multi-week history ({f.consumptionEvents} repair events).
+                        {f.consumptionEvents} repair consumption events across {f.historySpanDays} days.
                       </span>
                     )}
                   </td>

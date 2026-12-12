@@ -16,6 +16,16 @@ const MOVEMENT_TYPES: { value: StockMovementType; label: string; hint: string }[
     hint: 'Deducts physical stock used on a vehicle repair work order.',
   },
   {
+    value: 'STOCK_RESERVATION',
+    label: 'Reserve for Repair Job',
+    hint: 'Allocates available stock to a repair job without changing physical on-hand count.',
+  },
+  {
+    value: 'RESERVATION_RELEASE',
+    label: 'Release Reservation',
+    hint: 'Returns previously reserved units back to available stock.',
+  },
+  {
     value: 'SUPPLIER_RETURN',
     label: 'Supplier Return (−)',
     hint: 'Deducts stock returned to distributor under RMA/credit.',
@@ -91,7 +101,11 @@ export const MovementModal: React.FC<MovementModalProps> = ({
   useEffect(() => {
     if (type === 'PURCHASE_RECEIVED' || type === 'SUPPLIER_RETURN') {
       setReferenceType('PO');
-    } else if (type === 'REPAIR_CONSUMED') {
+    } else if (
+      type === 'REPAIR_CONSUMED' ||
+      type === 'STOCK_RESERVATION' ||
+      type === 'RESERVATION_RELEASE'
+    ) {
       setReferenceType('REPAIR_ORDER');
     } else if (type === 'INVENTORY_TRANSFER') {
       setReferenceType('TRANSFER');
@@ -106,6 +120,8 @@ export const MovementModal: React.FC<MovementModalProps> = ({
 
   const selectedProduct = state.products.find((p) => p.id === productId);
   const currentOnHand = selectedProduct?.quantityOnHand ?? 0;
+  const currentReserved = selectedProduct?.reservedQuantity ?? 0;
+  const currentAvailable = selectedProduct ? getAvailableQuantity(selectedProduct) : 0;
 
   let delta = 0;
   if (type === 'PURCHASE_RECEIVED' || type === 'CUSTOMER_RETURN') delta = quantity;
@@ -115,6 +131,23 @@ export const MovementModal: React.FC<MovementModalProps> = ({
     delta = adjustmentDirection === 'decrease' ? -quantity : quantity;
 
   const projectedOnHand = currentOnHand + delta;
+  let projectedReserved = currentReserved;
+  if (type === 'STOCK_RESERVATION') {
+    projectedReserved = currentReserved + quantity;
+  } else if (type === 'RESERVATION_RELEASE') {
+    projectedReserved = currentReserved - quantity;
+  } else if (type === 'REPAIR_CONSUMED' && releaseReserved) {
+    projectedReserved = Math.max(0, currentReserved - quantity);
+  } else {
+    projectedReserved = Math.min(currentReserved, Math.max(0, projectedOnHand));
+  }
+  const projectedAvailable = projectedOnHand - projectedReserved;
+  const invalidProjection =
+    projectedOnHand < 0 ||
+    projectedReserved < 0 ||
+    projectedAvailable < 0 ||
+    (type === 'STOCK_RESERVATION' && quantity > currentAvailable) ||
+    (type === 'RESERVATION_RELEASE' && quantity > currentReserved);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -189,27 +222,36 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               <div>
                 <div className="text-slate-400">On Hand</div>
                 <div className="font-mono tabular-nums text-sm font-semibold text-slate-100 mt-0.5">
-                  {selectedProduct.quantityOnHand} {selectedProduct.unitOfMeasure}
+                  {selectedProduct.quantityOnHand} →{' '}
+                  <span className={projectedOnHand < 0 ? 'text-rose-400' : 'text-slate-100'}>
+                    {projectedOnHand}
+                  </span>{' '}
+                  <span className="text-[11px] font-normal text-slate-400">
+                    {selectedProduct.unitOfMeasure}
+                  </span>
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400">Reserved</div>
+                <div className="font-mono tabular-nums text-sm font-semibold text-slate-200 mt-0.5">
+                  {currentReserved} →{' '}
+                  <span className={projectedReserved < 0 ? 'text-rose-400' : 'text-amber-300'}>
+                    {projectedReserved}
+                  </span>
                 </div>
               </div>
               <div>
                 <div className="text-slate-400">Available</div>
-                <div className="font-mono tabular-nums text-sm font-semibold text-cyan-400 mt-0.5">
-                  {getAvailableQuantity(selectedProduct)}
-                </div>
-              </div>
-              <div>
-                <div className="text-slate-400">After Movement</div>
                 <div
                   className={`font-mono tabular-nums text-sm font-semibold mt-0.5 ${
-                    projectedOnHand < 0
+                    invalidProjection
                       ? 'text-rose-400'
-                      : projectedOnHand <= selectedProduct.reorderPoint
+                      : projectedAvailable <= selectedProduct.reorderPoint
                       ? 'text-amber-400'
-                      : 'text-emerald-400'
+                      : 'text-cyan-400'
                   }`}
                 >
-                  {projectedOnHand}
+                  {currentAvailable} → {projectedAvailable}
                 </div>
               </div>
             </div>
@@ -367,7 +409,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={projectedOnHand < 0}
+              disabled={invalidProjection}
               className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Post Transaction

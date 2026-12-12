@@ -1,21 +1,33 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   Boxes,
+  ClipboardList,
   DollarSign,
   PackageX,
   RefreshCw,
   ShoppingCart,
 } from 'lucide-react';
 import { CategoryValuationChart, ConsumptionPurchaseChart } from '../components/charts/SvgCharts';
+import { DraftPoLineSeed } from '../components/modals/CreatePoModal';
 import { useInventoryStore } from '../context/InventoryStore';
 import { formatCad, formatDateCA } from '../data/canadianConfig';
-import { computeDashboardMetrics, getMovementTypeLabel } from '../services/inventoryEngine';
-import { NavSection, PartCategory } from '../types/inventory';
+import {
+  computeDashboardMetrics,
+  computeInventoryAlerts,
+  computeReplenishmentRecommendations,
+  getMovementTypeLabel,
+  InventoryAlertItem,
+} from '../services/inventoryEngine';
+import { NavSection, PartCategory, StockHealthStatus } from '../types/inventory';
 
 interface OverviewDashboardPageProps {
   onNavigate: (nav: NavSection) => void;
+  onOpenFilteredInventory: (statusFilter: StockHealthStatus | 'ALL', productId?: string | null) => void;
+  onOpenRecordMovement: (productId: string | null) => void;
+  onCreateDraftPo: (supplierId: string, lines: DraftPoLineSeed[]) => void;
 }
 
 const DATE_RANGES = [
@@ -39,10 +51,18 @@ const CATEGORIES: (PartCategory | 'ALL')[] = [
   'Replacement Components',
 ];
 
-export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ onNavigate }) => {
-  const { state, visibleProducts } = useInventoryStore();
+type AlertTab = 'ALL' | 'Out of Stock' | 'Low Stock' | 'Excess Stock';
+
+export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
+  onNavigate,
+  onOpenFilteredInventory,
+  onOpenRecordMovement,
+  onCreateDraftPo,
+}) => {
+  const { state, visibleProducts, can } = useInventoryStore();
   const [dateRangeDays, setDateRangeDays] = useState(30);
   const [categoryFilter, setCategoryFilter] = useState<PartCategory | 'ALL'>('ALL');
+  const [alertTab, setAlertTab] = useState<AlertTab>('ALL');
 
   const metrics = useMemo(
     () =>
@@ -57,15 +77,44 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
     [visibleProducts, state.movements, state.suppliers, state.purchaseOrders, dateRangeDays, categoryFilter]
   );
 
-  const visibleProductIds = useMemo(
+  const categoryFilteredProducts = useMemo(
     () =>
-      new Set(
-        visibleProducts
-          .filter((p) => categoryFilter === 'ALL' || p.category === categoryFilter)
-          .map((p) => p.id)
+      visibleProducts.filter(
+        (p) => p.status !== 'Archived' && (categoryFilter === 'ALL' || p.category === categoryFilter)
       ),
     [visibleProducts, categoryFilter]
   );
+
+  const visibleProductIds = useMemo(
+    () => new Set(categoryFilteredProducts.map((p) => p.id)),
+    [categoryFilteredProducts]
+  );
+
+  const alerts = useMemo(
+    () =>
+      computeInventoryAlerts(
+        categoryFilteredProducts,
+        state.movements,
+        state.suppliers,
+        state.purchaseOrders
+      ),
+    [categoryFilteredProducts, state.movements, state.suppliers, state.purchaseOrders]
+  );
+
+  const filteredAlerts = useMemo(
+    () => (alertTab === 'ALL' ? alerts : alerts.filter((a) => a.alertType === alertTab)),
+    [alerts, alertTab]
+  );
+
+  const replenishmentMap = useMemo(() => {
+    const recs = computeReplenishmentRecommendations(
+      categoryFilteredProducts,
+      state.movements,
+      state.suppliers,
+      state.purchaseOrders
+    );
+    return new Map(recs.map((r) => [r.productId, r]));
+  }, [categoryFilteredProducts, state.movements, state.suppliers, state.purchaseOrders]);
 
   const recentMovements = useMemo(
     () =>
@@ -83,6 +132,22 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
 
   const pct = (n: number) => (totalHealthSkus > 0 ? Math.round((n / totalHealthSkus) * 100) : 0);
 
+  const handleQuickDraftPo = (alert: InventoryAlertItem) => {
+    const rec = replenishmentMap.get(alert.product.id);
+    const fallbackQty = Math.max(
+      1,
+      (alert.product.maxStockLevel || alert.product.reorderPoint * 2) -
+        (alert.availableQuantity + alert.quantityOnOrder)
+    );
+    onCreateDraftPo(alert.product.supplierId, [
+      {
+        productId: alert.product.id,
+        orderedQty: rec?.recommendedOrderQty ?? fallbackQty,
+        unitCostCad: alert.product.purchaseCostCad,
+      },
+    ]);
+  };
+
   return (
     <div className="space-y-6">
       {/* Header + Filter Controls */}
@@ -92,7 +157,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
             Executive Inventory Overview
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Real-time deterministic valuation, stock health, purchasing flow, and consumption across{' '}
+            Real-time valuation, available vs. reserved stock balances, interactive alerts, and consumption across{' '}
             {state.settings.shopName}.
           </p>
         </div>
@@ -141,7 +206,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
             {formatCad(metrics.totalInventoryValueCad)}
           </div>
           <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-            Retail Est. {formatCad(metrics.totalRetailValueCad)} · CAD
+            Retail Est. {formatCad(metrics.totalRetailValueCad)} · Avg {formatCad(metrics.averageInventoryValueCad)}
           </div>
         </div>
 
@@ -155,7 +220,9 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
             <span className="text-sm font-normal text-slate-400">SKUs</span>
           </div>
           <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-            {metrics.totalUnitsOnHand.toLocaleString('en-CA')} total units on hand
+            {metrics.totalUnitsOnHand.toLocaleString('en-CA')} on hand ·{' '}
+            <span className="text-amber-300">{metrics.totalReservedUnits}</span> res ·{' '}
+            <span className="text-cyan-400">{metrics.totalAvailableUnits}</span> avail
           </div>
         </div>
 
@@ -165,11 +232,25 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
             <AlertTriangle className="w-4 h-4 text-amber-400" />
           </div>
           <div className="mt-2 flex items-baseline gap-3 font-mono tabular-nums">
-            <span className="text-2xl font-semibold text-amber-400">{metrics.lowStockCount}</span>
-            <span className="text-xs text-slate-400">low</span>
+            <button
+              type="button"
+              onClick={() => onOpenFilteredInventory('Low Stock')}
+              title="Open Low-Stock inventory records"
+              className="inline-flex items-baseline gap-1.5 hover:underline focus:outline-none"
+            >
+              <span className="text-2xl font-semibold text-amber-400">{metrics.lowStockCount}</span>
+              <span className="text-xs text-slate-400">low</span>
+            </button>
             <span className="text-slate-600">·</span>
-            <span className="text-2xl font-semibold text-rose-400">{metrics.outOfStockCount}</span>
-            <span className="text-xs text-slate-400">out</span>
+            <button
+              type="button"
+              onClick={() => onOpenFilteredInventory('Out of Stock')}
+              title="Open Out-of-Stock inventory records"
+              className="inline-flex items-baseline gap-1.5 hover:underline focus:outline-none"
+            >
+              <span className="text-2xl font-semibold text-rose-400">{metrics.outOfStockCount}</span>
+              <span className="text-xs text-slate-400">out</span>
+            </button>
           </div>
           <button
             type="button"
@@ -183,14 +264,34 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Annualized Turnover & Slow Stock</span>
+            <span>Inventory Turnover ({dateRangeDays}d Basis)</span>
             <RefreshCw className="w-4 h-4 text-cyan-400" />
           </div>
-          <div className="mt-2 text-2xl font-mono font-semibold tabular-nums text-slate-100">
-            {metrics.annualizedTurnover !== null ? `${metrics.annualizedTurnover}×` : 'N/A'}
+          <div className="mt-2 flex items-baseline gap-2.5 font-mono tabular-nums">
+            <span className="text-2xl font-semibold text-slate-100">
+              {metrics.annualizedTurnover !== null ? `${metrics.annualizedTurnover}×` : 'Unavailable'}
+            </span>
+            <span
+              className={`text-[11px] font-medium ${
+                metrics.turnoverStatus === 'Computed'
+                  ? 'text-emerald-400'
+                  : metrics.turnoverStatus === 'Preliminary'
+                  ? 'text-amber-400'
+                  : 'text-slate-500'
+              }`}
+            >
+              {metrics.turnoverStatus}
+            </span>
           </div>
-          <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-            Slow-moving (90d+): {formatCad(metrics.slowMovingValueCad)}
+          <div
+            className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums"
+            title={metrics.turnoverMethodologyNote}
+          >
+            {metrics.periodTurnoverRatio !== null
+              ? `Period: ${metrics.periodTurnoverRatio}× (COGS ÷ Avg Inv) · Slow: ${formatCad(
+                  metrics.slowMovingValueCad
+                )}`
+              : `Slow-moving (90d+): ${formatCad(metrics.slowMovingValueCad)}`}
           </div>
         </div>
       </div>
@@ -199,13 +300,13 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 flex items-center justify-between">
           <div>
-            <div className="text-xs text-slate-400">Consumption ({dateRangeDays}d)</div>
+            <div className="text-xs text-slate-400">COGS Consumed ({dateRangeDays}d)</div>
             <div className="text-lg font-mono font-semibold tabular-nums text-slate-100 mt-1">
               {formatCad(metrics.cogsInRangeCad)}
             </div>
           </div>
           <div className="text-right">
-            <div className="text-xs text-slate-400">Purchased ({dateRangeDays}d)</div>
+            <div className="text-xs text-slate-400">Received ({dateRangeDays}d)</div>
             <div className="text-lg font-mono font-semibold tabular-nums text-amber-300 mt-1">
               {formatCad(metrics.purchasingInRangeCad)}
             </div>
@@ -214,41 +315,241 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 lg:col-span-2 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-slate-200">Inventory Health Distribution</span>
-            <div className="flex flex-wrap gap-4 font-mono text-[11px] text-slate-400">
-              <span className="text-emerald-400">
+            <span className="font-medium text-slate-200">
+              Inventory Health Distribution <span className="text-slate-500 font-normal">(click to filter ledger)</span>
+            </span>
+            <div className="flex flex-wrap gap-4 font-mono text-[11px]">
+              <button
+                type="button"
+                onClick={() => onOpenFilteredInventory('Healthy')}
+                className="text-emerald-400 hover:underline"
+              >
                 Healthy: {metrics.healthDistribution.healthy} ({pct(metrics.healthDistribution.healthy)}%)
-              </span>
-              <span className="text-amber-400">
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenFilteredInventory('Low Stock')}
+                className="text-amber-400 hover:underline"
+              >
                 Low: {metrics.healthDistribution.lowStock} ({pct(metrics.healthDistribution.lowStock)}%)
-              </span>
-              <span className="text-rose-400">
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenFilteredInventory('Out of Stock')}
+                className="text-rose-400 hover:underline"
+              >
                 Out: {metrics.healthDistribution.outOfStock} ({pct(metrics.healthDistribution.outOfStock)}%)
-              </span>
-              <span className="text-cyan-400">
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenFilteredInventory('Excess Stock')}
+                className="text-cyan-400 hover:underline"
+              >
                 Excess: {metrics.healthDistribution.excess} ({pct(metrics.healthDistribution.excess)}%)
-              </span>
+              </button>
             </div>
           </div>
           <div className="h-2.5 w-full rounded-sm bg-[#1A202B] overflow-hidden flex">
-            <div
-              className="bg-emerald-500 h-full"
+            <button
+              type="button"
+              aria-label="Filter Healthy inventory"
+              onClick={() => onOpenFilteredInventory('Healthy')}
+              className="bg-emerald-500 hover:bg-emerald-400 h-full transition-colors"
               style={{ width: `${pct(metrics.healthDistribution.healthy)}%` }}
             />
-            <div
-              className="bg-amber-500 h-full"
+            <button
+              type="button"
+              aria-label="Filter Low Stock inventory"
+              onClick={() => onOpenFilteredInventory('Low Stock')}
+              className="bg-amber-500 hover:bg-amber-400 h-full transition-colors"
               style={{ width: `${pct(metrics.healthDistribution.lowStock)}%` }}
             />
-            <div
-              className="bg-rose-500 h-full"
+            <button
+              type="button"
+              aria-label="Filter Out of Stock inventory"
+              onClick={() => onOpenFilteredInventory('Out of Stock')}
+              className="bg-rose-500 hover:bg-rose-400 h-full transition-colors"
               style={{ width: `${pct(metrics.healthDistribution.outOfStock)}%` }}
             />
-            <div
-              className="bg-cyan-500 h-full"
+            <button
+              type="button"
+              aria-label="Filter Excess Stock inventory"
+              onClick={() => onOpenFilteredInventory('Excess Stock')}
+              className="bg-cyan-500 hover:bg-cyan-400 h-full transition-colors"
               style={{ width: `${pct(metrics.healthDistribution.excess)}%` }}
             />
           </div>
+          <div className="text-[11px] font-mono text-slate-400">
+            Turnover Basis: {metrics.turnoverMethodologyNote}
+          </div>
         </div>
+      </div>
+
+      {/* Interactive Inventory Alerts */}
+      <div className="bg-[#12161E] border border-[#222936] rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[#222936] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-display font-semibold text-slate-100">
+              Interactive Inventory Alerts ({filteredAlerts.length})
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Select any out-of-stock, low-stock, or excess-stock alert to open its filtered ledger record and transaction history.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E13] border border-[#222936] rounded-md self-start">
+            {(
+              [
+                { key: 'ALL', label: `All (${alerts.length})` },
+                { key: 'Out of Stock', label: `Out (${metrics.outOfStockCount})` },
+                { key: 'Low Stock', label: `Low (${metrics.lowStockCount})` },
+                { key: 'Excess Stock', label: `Excess (${metrics.excessStockCount})` },
+              ] as { key: AlertTab; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setAlertTab(tab.key)}
+                className={`px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap transition-colors ${
+                  alertTab === tab.key
+                    ? 'bg-[#1D2432] text-cyan-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredAlerts.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-400">
+            No inventory alerts in this filter.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#1E2532]">
+            {filteredAlerts.map((alert) => {
+              const typeColor =
+                alert.alertType === 'Out of Stock'
+                  ? 'text-rose-400'
+                  : alert.alertType === 'Low Stock'
+                  ? 'text-amber-400'
+                  : 'text-cyan-400';
+
+              return (
+                <div
+                  key={alert.id}
+                  onClick={() => onOpenFilteredInventory(alert.alertType, alert.product.id)}
+                  className="p-4 hover:bg-[#161C27] cursor-pointer transition-colors"
+                >
+                  <div className="flex flex-col xl:flex-row xl:items-start justify-between gap-4">
+                    <div className="space-y-2 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                        <span className={`font-semibold ${typeColor}`}>{alert.alertType}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="font-mono text-cyan-400">{alert.product.sku}</span>
+                        <span className="font-semibold text-slate-100">{alert.product.name}</span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-[#0B0E13] border border-[#1E2532] rounded-md px-3 py-2 font-mono tabular-nums">
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Current Qty</div>
+                          <div className="text-slate-100">
+                            {alert.product.quantityOnHand} on hand{' '}
+                            <span className="text-slate-400">
+                              ({alert.availableQuantity} avail / {alert.product.reservedQuantity} res)
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">
+                            {alert.alertType === 'Excess Stock' ? 'Max Stock Level' : 'Reorder Point'}
+                          </div>
+                          <div className="text-slate-200">
+                            {alert.alertType === 'Excess Stock'
+                              ? `${alert.product.maxStockLevel} max`
+                              : `${alert.product.reorderPoint} ROP (Min ${alert.product.minStockThreshold})`}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">On Order</div>
+                          <div className="text-cyan-300">{alert.quantityOnOrder} unit(s)</div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-500 font-sans">Primary Supplier</div>
+                          <div className="text-slate-200 font-sans truncate">
+                            {alert.supplierName} ({alert.supplierLeadDays}d)
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-xs text-cyan-300">
+                        <span className="text-slate-400">Recommended Next Action: </span>
+                        {alert.recommendedAction}
+                      </div>
+
+                      {alert.recentMovements.length > 0 && (
+                        <div className="text-[11px] text-slate-400 space-y-1">
+                          <div className="text-slate-500 font-medium">Relevant Movement History:</div>
+                          <div className="flex flex-wrap gap-x-5 gap-y-1 font-mono">
+                            {alert.recentMovements.map((m) => (
+                              <span key={m.id}>
+                                {formatDateCA(m.occurredAt, state.settings.dateFormat, state.settings.timezone)}{' '}
+                                · {getMovementTypeLabel(m.type)} (
+                                {m.quantityDelta > 0
+                                  ? `+${m.quantityDelta}`
+                                  : m.quantityDelta === 0
+                                  ? m.type === 'STOCK_RESERVATION'
+                                    ? `Res ${m.absoluteQuantity}`
+                                    : m.absoluteQuantity
+                                  : m.quantityDelta}
+                                )
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div
+                      className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onOpenFilteredInventory(alert.alertType, alert.product.id)}
+                        className="px-3 py-1.5 rounded text-xs font-medium border border-[#2D3648] bg-[#161B25] text-slate-200 hover:border-cyan-500/50 inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        Open in Ledger
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!can('RECORD_MOVEMENT')}
+                        onClick={() => onOpenRecordMovement(alert.product.id)}
+                        className="px-2.5 py-1.5 rounded text-xs font-medium border border-[#2D3648] bg-[#161B25] text-slate-200 hover:border-cyan-500/50 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" />
+                        Move
+                      </button>
+                      {alert.alertType !== 'Excess Stock' && (
+                        <button
+                          type="button"
+                          disabled={!can('CREATE_PO')}
+                          onClick={() => handleQuickDraftPo(alert)}
+                          className="px-2.5 py-1.5 rounded text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <ClipboardList className="w-3 h-3" />
+                          Draft PO
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Charts Row */}
@@ -328,10 +629,22 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({ on
                       </td>
                       <td
                         className={`py-2.5 px-3 text-right font-mono tabular-nums font-semibold ${
-                          m.quantityDelta > 0 ? 'text-emerald-400' : 'text-amber-400'
+                          m.quantityDelta > 0
+                            ? 'text-emerald-400'
+                            : m.quantityDelta < 0
+                            ? 'text-amber-400'
+                            : 'text-cyan-400'
                         }`}
                       >
-                        {m.quantityDelta > 0 ? `+${m.quantityDelta}` : m.quantityDelta}
+                        {m.quantityDelta > 0
+                          ? `+${m.quantityDelta}`
+                          : m.quantityDelta === 0
+                          ? m.type === 'STOCK_RESERVATION'
+                            ? `Res (${m.absoluteQuantity})`
+                            : m.type === 'RESERVATION_RELEASE'
+                            ? `Rel (${m.absoluteQuantity})`
+                            : `Xfer (${m.absoluteQuantity})`
+                          : m.quantityDelta}
                       </td>
                       <td className="py-2.5 px-4 text-slate-400 truncate max-w-[260px]">
                         {m.referenceCode ? `${m.referenceCode} · ` : ''}

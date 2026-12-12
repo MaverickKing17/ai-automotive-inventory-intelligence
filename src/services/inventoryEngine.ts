@@ -52,9 +52,11 @@ export function getMovementSign(type: StockMovementType): 1 | -1 | 0 {
     case 'SUPPLIER_RETURN':
     case 'DAMAGED_WRITEOFF':
       return -1;
+    case 'STOCK_RESERVATION':
+    case 'RESERVATION_RELEASE':
     case 'INVENTORY_TRANSFER':
     case 'STOCK_ADJUSTMENT':
-      return 0; // caller provides signed delta
+      return 0; // reservation or caller-signed delta
   }
 }
 
@@ -64,6 +66,10 @@ export function getMovementTypeLabel(type: StockMovementType): string {
       return 'Purchase Received';
     case 'REPAIR_CONSUMED':
       return 'Consumed on Repair Job';
+    case 'STOCK_RESERVATION':
+      return 'Reserved for Repair Job';
+    case 'RESERVATION_RELEASE':
+      return 'Reservation Released';
     case 'SUPPLIER_RETURN':
       return 'Supplier Return';
     case 'CUSTOMER_RETURN':
@@ -171,6 +177,7 @@ export function computeForecasts(
         availableQuantity,
         quantityOnOrder,
         observationDays,
+        historySpanDays,
         consumptionEvents: consumptionEvents.length,
         totalConsumedInWindow,
         averageDailyUsage: Math.round(averageDailyUsage * 100) / 100,
@@ -260,6 +267,8 @@ export function computeReplenishmentRecommendations(
       supplierId: product.supplierId,
       supplierName: supplier?.name ?? 'Unassigned Supplier',
       leadTimeDays,
+      currentStock: product.quantityOnHand,
+      reservedQuantity: product.reservedQuantity,
       availableQuantity,
       quantityOnOrder,
       effectivePosition,
@@ -303,6 +312,8 @@ export function computeIntelligenceInsights(
 
     // 1. Out of Stock
     if (product.quantityOnHand <= 0) {
+      const lostRevPerUnit = Math.max(0, product.sellingPriceCad - product.purchaseCostCad);
+      const monthlyRate = forecast?.averageMonthlyUsage ?? 0;
       insights.push({
         id: `ins-oos-${product.id}`,
         category: 'Out of Stock',
@@ -311,16 +322,26 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} is completely out of stock`,
-        explanation: `Physical quantity on hand is 0 ${product.unitOfMeasure}(s). ${
-          onOrder > 0
-            ? `${onOrder} unit(s) are currently on open purchase order(s).`
-            : 'No active purchase order covers this shortage.'
-        }`,
-        recordedBasis: `Ledger quantityOnHand = 0 · Open PO units = ${onOrder}`,
+        whatDetected: `Physical quantity on hand has reached 0 ${product.unitOfMeasure}(s) (Reorder Point: ${product.reorderPoint}).`,
+        whyItMatters:
+          'Active repair jobs requiring this part face bay delays until replenishment arrives from the supplier.',
+        supportingData: `On Hand: 0 · Reserved: ${product.reservedQuantity} · On Order: ${onOrder} · 90d Usage: ${
+          forecast?.totalConsumedInWindow ?? 0
+        } unit(s)`,
+        financialImpact:
+          monthlyRate > 0 && lostRevPerUnit > 0
+            ? `Gross margin at risk ~$${(monthlyRate * lostRevPerUnit).toFixed(
+                2
+              )} CAD/mo based on ${monthlyRate.toFixed(1)}/mo historical usage ($${lostRevPerUnit.toFixed(
+                2
+              )}/unit margin).`
+            : `Unit purchase cost $${product.purchaseCostCad.toFixed(2)} CAD · Selling price $${product.sellingPriceCad.toFixed(
+                2
+              )} CAD.`,
         recommendedAction:
           onOrder > 0
             ? `Expedite delivery from ${supplier?.name ?? 'supplier'} or receive open PO upon arrival.`
-            : `Create a purchase order with ${supplier?.name ?? 'supplier'} (${supplier?.leadTimeDays ?? 3}d lead time).`,
+            : `Create a Draft PO with ${supplier?.name ?? 'supplier'} (${supplier?.leadTimeDays ?? 3}d lead time).`,
         metricValue: '0 on hand',
       });
       continue;
@@ -328,6 +349,8 @@ export function computeIntelligenceInsights(
 
     // 2. Low Stock
     if (available <= product.reorderPoint) {
+      const targetOrder = Math.max(1, (product.maxStockLevel || product.reorderPoint * 2) - (available + onOrder));
+      const estOrderCost = targetOrder * product.purchaseCostCad;
       insights.push({
         id: `ins-low-${product.id}`,
         category: 'Low Stock',
@@ -336,16 +359,23 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} is below reorder threshold (${available} available)`,
-        explanation: `Available quantity (${available}) is below the configured reorder point (${product.reorderPoint}).${
+        whatDetected: `Available stock (${available}) is at or below the reorder point (${product.reorderPoint}).`,
+        whyItMatters:
           forecast?.estimatedDaysRemaining !== null && forecast?.estimatedDaysRemaining !== undefined
-            ? ` At recent usage of ${forecast.averageDailyUsage}/day, stock covers ~${forecast.estimatedDaysRemaining} days.`
-            : ''
-        }`,
-        recordedBasis: `On Hand ${product.quantityOnHand} − Reserved ${product.reservedQuantity} = ${available} available · Reorder Point ${product.reorderPoint}`,
+            ? `At recorded usage of ${forecast.averageDailyUsage}/day, available stock covers ~${forecast.estimatedDaysRemaining} day(s) vs. ${
+                supplier?.leadTimeDays ?? 3
+              }-day supplier lead time.`
+            : `Stock buffer has fallen below configured reorder point (${product.reorderPoint}); lead time is ${
+                supplier?.leadTimeDays ?? 3
+              } day(s).`,
+        supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · ROP: ${product.reorderPoint}`,
+        financialImpact: `Estimated replenishment to target max (${
+          product.maxStockLevel || product.reorderPoint * 2
+        }): $${estOrderCost.toFixed(2)} CAD pre-tax (${targetOrder} × $${product.purchaseCostCad.toFixed(2)}).`,
         recommendedAction:
           onOrder > 0
             ? `${onOrder} unit(s) already on order. Monitor inbound delivery.`
-            : `Generate replenishment draft PO via Replenishment module.`,
+            : `Review and draft a purchase order via Replenishment.`,
         metricValue: `${available} / ${product.reorderPoint} ROP`,
       });
     }
@@ -362,10 +392,15 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} holds ${excessUnits} units above max stock target`,
-        explanation: `Current stock (${product.quantityOnHand}) exceeds configured maximum stock level (${product.maxStockLevel}), tying up $${excessValue.toFixed(
+        whatDetected: `Quantity on hand (${product.quantityOnHand}) exceeds configured Max Stock Level (${product.maxStockLevel}) by ${excessUnits} unit(s).`,
+        whyItMatters:
+          'Excess stock ties up cash in parts shelving and increases shelf-wear or obsolescence exposure.',
+        supportingData: `On Hand: ${product.quantityOnHand} · Max Target: ${product.maxStockLevel} · 90d Consumed: ${
+          forecast?.totalConsumedInWindow ?? 0
+        }`,
+        financialImpact: `$${excessValue.toFixed(2)} CAD working capital held above max target (${excessUnits} × $${product.purchaseCostCad.toFixed(
           2
-        )} CAD in working capital.`,
-        recordedBasis: `Quantity on hand ${product.quantityOnHand} vs maxStockLevel ${product.maxStockLevel}`,
+        )} CAD).`,
         recommendedAction: 'Pause reordering and review supplier return eligibility or inter-bay transfer.',
         metricValue: `+$${excessValue.toFixed(0)} CAD excess`,
       });
@@ -382,15 +417,23 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} has had no stock movement for ${forecast.daysSinceLastMovement} days`,
-        explanation: `No repair consumption or outward movement recorded since ${forecast.lastMovementDate?.slice(
+        whatDetected: `Zero outward consumption or movement recorded for ${forecast.daysSinceLastMovement} days (last activity ${forecast.lastMovementDate?.slice(
           0,
           10
-        )}. ${product.quantityOnHand} unit(s) represent $${tiedUp.toFixed(2)} CAD in stagnant inventory.`,
-        recordedBasis: `Last movement ${forecast.daysSinceLastMovement} days ago · Value $${tiedUp.toFixed(2)} CAD`,
+        )}).`,
+        whyItMatters:
+          'Dormant automotive components lose warranty shelf life and lock up working capital that could fund fast-moving consumables.',
+        supportingData: `On Hand: ${product.quantityOnHand} · Last Movement: ${forecast.lastMovementDate?.slice(
+          0,
+          10
+        )} · Unit Cost: $${product.purchaseCostCad.toFixed(2)} CAD`,
+        financialImpact: `$${tiedUp.toFixed(2)} CAD tied up in stagnant inventory (${product.quantityOnHand} × $${product.purchaseCostCad.toFixed(
+          2
+        )} CAD).`,
         recommendedAction:
           tiedUp > 1000
-            ? 'Evaluate supplier RMA credit or wholesale liquidation to specialty Euro/performance shops.'
-            : 'Verify part compatibility against active bay bookings; consider reducing max stock level.',
+            ? 'Evaluate supplier RMA credit or wholesale transfer to specialty repair shops.'
+            : 'Verify part compatibility against booked vehicles and lower max stock level.',
         metricValue: `${forecast.daysSinceLastMovement}d dormant`,
       });
     }
@@ -413,6 +456,7 @@ export function computeIntelligenceInsights(
     const recentDaily = recent7dQty / 7;
     const baselineDaily = baselineQty / 60;
     if (recent7dQty >= 3 && baselineDaily > 0 && recentDaily >= baselineDaily * 2.2) {
+      const surgeSpend7d = recent7dQty * product.purchaseCostCad;
       insights.push({
         id: `ins-spike-${product.id}`,
         category: 'Unusual Consumption',
@@ -421,11 +465,15 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} 7-day usage surged ${(recentDaily / baselineDaily).toFixed(1)}× above baseline`,
-        explanation: `Consumed ${recent7dQty} unit(s) in the last 7 days (${recentDaily.toFixed(
+        whatDetected: `7-day repair consumption reached ${recent7dQty} unit(s) (${recentDaily.toFixed(
           2
-        )}/day) compared with prior 60-day baseline (${baselineDaily.toFixed(2)}/day).`,
-        recordedBasis: `7d consumed = ${recent7dQty} vs 60d baseline = ${baselineQty}`,
-        recommendedAction: 'Confirm whether surge reflects seasonal weather demand or bulk fleet work before raising safety stock.',
+        )}/day) vs. prior 60-day baseline of ${baselineDaily.toFixed(2)}/day.`,
+        whyItMatters:
+          'Sudden consumption spikes can exhaust safety stock faster than static reorder points anticipate.',
+        supportingData: `Last 7d: ${recent7dQty} units · Prior 60d: ${baselineQty} units · Current Available: ${available}`,
+        financialImpact: `$${surgeSpend7d.toFixed(2)} CAD replacement value consumed in the past 7 days.`,
+        recommendedAction:
+          'Confirm whether surge reflects seasonal weather demand or bulk fleet work before raising safety stock.',
         metricValue: `${recent7dQty} used / 7d`,
       });
     }
@@ -439,6 +487,7 @@ export function computeIntelligenceInsights(
     );
     if (varianceMovements.length > 0) {
       const netVariance = varianceMovements.reduce((s, m) => s + m.quantityDelta, 0);
+      const varianceValue = Math.abs(netVariance) * product.purchaseCostCad;
       insights.push({
         id: `ins-disc-${product.id}`,
         category: 'Inventory Discrepancy',
@@ -447,11 +496,20 @@ export function computeIntelligenceInsights(
         sku: product.sku,
         productName: product.name,
         headline: `${product.sku} recorded a recent cycle-count variance or write-off`,
-        explanation: `${varianceMovements.length} adjustment/write-off transaction(s) recorded in the last 30 days (net ${
+        whatDetected: `${varianceMovements.length} adjustment/write-off entry(s) posted in the last 30 days (net ${
           netVariance > 0 ? `+${netVariance}` : netVariance
-        } units). Reason: "${varianceMovements[0].reason}".`,
-        recordedBasis: `${varianceMovements.length} adjustment log(s) in 30d`,
-        recommendedAction: 'Schedule physical bin spot-check and verify work-order parts billing discipline.',
+        } units).`,
+        whyItMatters:
+          'Repeated stock adjustments or damage write-offs indicate unbilled repair parts, bin misplacement, or handling loss.',
+        supportingData: `Latest Note: "${varianceMovements[0].reason}" · Ref: ${
+          varianceMovements[0].referenceCode || varianceMovements[0].type
+        }`,
+        financialImpact:
+          varianceValue > 0
+            ? `$${varianceValue.toFixed(2)} CAD inventory cost variance recorded over 30 days.`
+            : 'Zero net cost variance.',
+        recommendedAction:
+          'Schedule a physical bin spot-check and verify work-order parts billing discipline.',
         metricValue: `${netVariance > 0 ? `+${netVariance}` : netVariance} adj`,
       });
     }
@@ -463,17 +521,96 @@ export function computeIntelligenceInsights(
   });
 }
 
+export interface InventoryAlertItem {
+  id: string;
+  alertType: 'Out of Stock' | 'Low Stock' | 'Excess Stock';
+  severity: 'critical' | 'warning';
+  product: Product;
+  availableQuantity: number;
+  quantityOnOrder: number;
+  supplierName: string;
+  supplierLeadDays: number;
+  recentMovements: StockMovement[];
+  recommendedAction: string;
+}
+
+export function computeInventoryAlerts(
+  products: Product[],
+  movements: StockMovement[],
+  suppliers: Supplier[],
+  purchaseOrders: PurchaseOrder[]
+): InventoryAlertItem[] {
+  const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
+  const alerts: InventoryAlertItem[] = [];
+
+  for (const product of products) {
+    const status = getProductStockStatus(product);
+    if (status !== 'Out of Stock' && status !== 'Low Stock' && status !== 'Excess Stock') {
+      continue;
+    }
+    const supplier = supplierMap.get(product.supplierId);
+    const available = getAvailableQuantity(product);
+    const onOrder = getQuantityOnOrder(product.id, purchaseOrders);
+    const recentMovements = movements
+      .filter((m) => m.productId === product.id)
+      .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime())
+      .slice(0, 3);
+
+    let recommendedAction = '';
+    if (status === 'Out of Stock') {
+      recommendedAction =
+        onOrder > 0
+          ? `Expedite ${onOrder} unit(s) on open PO from ${supplier?.name ?? 'supplier'}.`
+          : `Create Draft PO with ${supplier?.name ?? 'supplier'} (${supplier?.leadTimeDays ?? 3}d lead).`;
+    } else if (status === 'Low Stock') {
+      recommendedAction =
+        onOrder > 0
+          ? `Monitor ${onOrder} inbound unit(s); verify reserve allocations.`
+          : `Review replenishment quantity and draft PO (${supplier?.leadTimeDays ?? 3}d lead).`;
+    } else {
+      recommendedAction = `Pause reorders; ${
+        product.quantityOnHand - product.maxStockLevel
+      } unit(s) above Max (${product.maxStockLevel}).`;
+    }
+
+    alerts.push({
+      id: `alert-${product.id}`,
+      alertType: status,
+      severity: status === 'Out of Stock' || available <= product.minStockThreshold ? 'critical' : 'warning',
+      product,
+      availableQuantity: available,
+      quantityOnOrder: onOrder,
+      supplierName: supplier?.name ?? 'Unassigned Supplier',
+      supplierLeadDays: supplier?.leadTimeDays ?? 3,
+      recentMovements,
+      recommendedAction,
+    });
+  }
+
+  return alerts.sort((a, b) => {
+    const typeRank = { 'Out of Stock': 0, 'Low Stock': 1, 'Excess Stock': 2 };
+    return typeRank[a.alertType] - typeRank[b.alertType];
+  });
+}
+
 export interface DashboardMetrics {
   totalInventoryValueCad: number;
   totalRetailValueCad: number;
+  beginningInventoryValueCad: number;
+  averageInventoryValueCad: number;
   totalActiveSkus: number;
   totalUnitsOnHand: number;
+  totalReservedUnits: number;
+  totalAvailableUnits: number;
   lowStockCount: number;
   outOfStockCount: number;
   excessStockCount: number;
   replenishmentCount: number;
   slowMovingValueCad: number;
+  periodTurnoverRatio: number | null;
   annualizedTurnover: number | null;
+  turnoverStatus: 'Computed' | 'Preliminary' | 'Unavailable';
+  turnoverMethodologyNote: string;
   cogsInRangeCad: number;
   purchasingInRangeCad: number;
   categoryValuation: { category: PartCategory; valueCad: number; units: number }[];
@@ -502,6 +639,8 @@ export function computeDashboardMetrics(
   let totalInventoryValueCad = 0;
   let totalRetailValueCad = 0;
   let totalUnitsOnHand = 0;
+  let totalReservedUnits = 0;
+  let totalAvailableUnits = 0;
   let lowStockCount = 0;
   let outOfStockCount = 0;
   let excessStockCount = 0;
@@ -515,6 +654,8 @@ export function computeDashboardMetrics(
     totalInventoryValueCad += val;
     totalRetailValueCad += ret;
     totalUnitsOnHand += p.quantityOnHand;
+    totalReservedUnits += p.reservedQuantity;
+    totalAvailableUnits += getAvailableQuantity(p);
 
     const status = getProductStockStatus(p);
     if (status === 'Out of Stock') outOfStockCount++;
@@ -547,17 +688,55 @@ export function computeDashboardMetrics(
     (m) => activeIds.has(m.productId) && new Date(m.occurredAt).getTime() >= rangeCutoff
   );
 
-  const cogsInRangeCad = filteredMovements
-    .filter((m) => m.type === 'REPAIR_CONSUMED' || m.type === 'DAMAGED_WRITEOFF')
-    .reduce((sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad, 0);
+  const consumptionMovementsInRange = filteredMovements.filter(
+    (m) => m.type === 'REPAIR_CONSUMED' || m.type === 'DAMAGED_WRITEOFF'
+  );
+
+  const cogsInRangeCad = consumptionMovementsInRange.reduce(
+    (sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad,
+    0
+  );
 
   const purchasingInRangeCad = filteredMovements
     .filter((m) => m.type === 'PURCHASE_RECEIVED')
     .reduce((sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad, 0);
 
-  const annualizedCogs = (cogsInRangeCad / Math.max(1, dateRangeDays)) * 365;
-  const annualizedTurnover =
-    totalInventoryValueCad > 0 ? Math.round((annualizedCogs / totalInventoryValueCad) * 10) / 10 : null;
+  // Reconstruct period beginning inventory value from recorded stock movements in the date range
+  const netValueDeltaInRange = filteredMovements.reduce(
+    (sum, m) => sum + m.quantityDelta * m.unitCostCad,
+    0
+  );
+  const beginningInventoryValueCad = Math.max(0, totalInventoryValueCad - netValueDeltaInRange);
+  const averageInventoryValueCad = Math.max(
+    0,
+    (beginningInventoryValueCad + totalInventoryValueCad) / 2
+  );
+
+  let periodTurnoverRatio: number | null = null;
+  let annualizedTurnover: number | null = null;
+  let turnoverStatus: DashboardMetrics['turnoverStatus'] = 'Unavailable';
+  let turnoverMethodologyNote = '';
+
+  if (averageInventoryValueCad <= 0 || consumptionMovementsInRange.length === 0 || cogsInRangeCad <= 0) {
+    turnoverStatus = 'Unavailable';
+    turnoverMethodologyNote = `Insufficient consumption records in the ${dateRangeDays}-day window to compute Cost of Goods Consumed ÷ Average Inventory Value.`;
+  } else {
+    periodTurnoverRatio = Math.round((cogsInRangeCad / averageInventoryValueCad) * 100) / 100;
+    const annualizedCogs = (cogsInRangeCad / Math.max(1, dateRangeDays)) * 365;
+    annualizedTurnover = Math.round((annualizedCogs / averageInventoryValueCad) * 10) / 10;
+
+    if (dateRangeDays < 30 || consumptionMovementsInRange.length < 3) {
+      turnoverStatus = 'Preliminary';
+      turnoverMethodologyNote = `Preliminary (${consumptionMovementsInRange.length} event(s) over ${dateRangeDays}d): Period COGS ($${cogsInRangeCad.toFixed(
+        2
+      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× period (${annualizedTurnover}× annualized).`;
+    } else {
+      turnoverStatus = 'Computed';
+      turnoverMethodologyNote = `${dateRangeDays}d COGS ($${cogsInRangeCad.toFixed(
+        2
+      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× period (${annualizedTurnover}× annualized).`;
+    }
+  }
 
   // Build bucketed trend series (6 periods across dateRangeDays)
   const buckets = 6;
@@ -592,14 +771,21 @@ export function computeDashboardMetrics(
   return {
     totalInventoryValueCad,
     totalRetailValueCad,
+    beginningInventoryValueCad,
+    averageInventoryValueCad,
     totalActiveSkus: activeProducts.length,
     totalUnitsOnHand,
+    totalReservedUnits,
+    totalAvailableUnits,
     lowStockCount,
     outOfStockCount,
     excessStockCount,
     replenishmentCount: recs.length,
     slowMovingValueCad,
+    periodTurnoverRatio,
     annualizedTurnover,
+    turnoverStatus,
+    turnoverMethodologyNote,
     cogsInRangeCad,
     purchasingInRangeCad,
     categoryValuation,
@@ -616,7 +802,7 @@ export function computeDashboardMetrics(
 export interface RecordMovementInput {
   productId: string;
   type: StockMovementType;
-  quantity: number; // positive magnitude, or signed for STOCK_ADJUSTMENT
+  quantity: number; // positive magnitude
   adjustmentDirection?: 'increase' | 'decrease';
   releaseReserved?: boolean;
   reason: string;
@@ -646,10 +832,11 @@ export function applyStockMovement(
   }
 
   let delta = 0;
-  if (
-    input.type === 'PURCHASE_RECEIVED' ||
-    input.type === 'CUSTOMER_RETURN'
-  ) {
+  let nextReserved = product.reservedQuantity;
+  const previousOnHand = product.quantityOnHand;
+  const previousReserved = product.reservedQuantity;
+
+  if (input.type === 'PURCHASE_RECEIVED' || input.type === 'CUSTOMER_RETURN') {
     delta = input.quantity;
   } else if (
     input.type === 'REPAIR_CONSUMED' ||
@@ -660,11 +847,26 @@ export function applyStockMovement(
   } else if (input.type === 'STOCK_ADJUSTMENT') {
     delta = input.adjustmentDirection === 'decrease' ? -input.quantity : input.quantity;
   } else if (input.type === 'INVENTORY_TRANSFER') {
-    // Inter-bin or inter-location transfer: if destinationLocation is a different shop location ID, update location or net 0 if intra-shop bin transfer
     delta = 0;
+  } else if (input.type === 'STOCK_RESERVATION') {
+    const currentAvailable = getAvailableQuantity(product);
+    if (input.quantity > currentAvailable) {
+      return {
+        error: `Cannot reserve ${input.quantity} ${product.unitOfMeasure}(s) for ${product.sku}. Only ${currentAvailable} available (${previousOnHand} on hand − ${previousReserved} reserved).`,
+      };
+    }
+    delta = 0;
+    nextReserved = previousReserved + input.quantity;
+  } else if (input.type === 'RESERVATION_RELEASE') {
+    if (input.quantity > previousReserved) {
+      return {
+        error: `Cannot release ${input.quantity} reserved ${product.unitOfMeasure}(s) for ${product.sku}. Currently reserved: ${previousReserved}.`,
+      };
+    }
+    delta = 0;
+    nextReserved = previousReserved - input.quantity;
   }
 
-  const previousOnHand = product.quantityOnHand;
   const newOnHand = previousOnHand + delta;
 
   if (newOnHand < 0) {
@@ -673,10 +875,11 @@ export function applyStockMovement(
     };
   }
 
-  const nextReserved =
-    input.type === 'REPAIR_CONSUMED' && input.releaseReserved
-      ? Math.max(0, product.reservedQuantity - input.quantity)
-      : Math.min(product.reservedQuantity, newOnHand);
+  if (input.type === 'REPAIR_CONSUMED' && input.releaseReserved) {
+    nextReserved = Math.max(0, previousReserved - input.quantity);
+  } else if (input.type !== 'STOCK_RESERVATION' && input.type !== 'RESERVATION_RELEASE') {
+    nextReserved = Math.min(previousReserved, newOnHand);
+  }
 
   const activeUser = state.users.find((u) => u.id === state.activeUserId) ?? state.users[0];
   const nowIso = new Date().toISOString();
@@ -693,6 +896,8 @@ export function applyStockMovement(
     absoluteQuantity: input.quantity,
     previousOnHand,
     newOnHand,
+    previousReserved,
+    newReserved: nextReserved,
     unitCostCad: product.purchaseCostCad,
     occurredAt: nowIso,
     userId: activeUser.id,
@@ -718,6 +923,11 @@ export function applyStockMovement(
   const nextProducts = [...state.products];
   nextProducts[productIndex] = updatedProduct;
 
+  const summarySuffix =
+    input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE'
+      ? `Reserved ${previousReserved} → ${nextReserved}`
+      : `On Hand ${previousOnHand} → ${newOnHand}`;
+
   const auditEntry = {
     id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     shopId: state.settings.shopId,
@@ -728,7 +938,7 @@ export function applyStockMovement(
     action: input.type,
     entityType: 'MOVEMENT' as const,
     entityId: movement.id,
-    summary: `${getMovementTypeLabel(input.type)}: ${product.sku} (${previousOnHand} → ${newOnHand}) — ${input.reason.trim()}`,
+    summary: `${getMovementTypeLabel(input.type)}: ${product.sku} (${summarySuffix}) — ${input.reason.trim()}`,
   };
 
   return {

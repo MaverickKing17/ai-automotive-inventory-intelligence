@@ -412,9 +412,9 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             {filteredInsights.map((ins) => (
               <div
                 key={ins.id}
-                className="bg-[#12161E] border border-[#222936] rounded-lg p-4 space-y-2.5 flex flex-col justify-between"
+                className="bg-[#12161E] border border-[#222936] rounded-lg p-4 space-y-3 flex flex-col justify-between"
               >
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className={`inline-flex items-center gap-1.5 font-semibold ${severityStyle(ins.severity)}`}>
                       {ins.severity === 'critical' ? (
@@ -430,15 +430,37 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
                   </div>
 
                   <div className="text-sm font-semibold text-slate-100">{ins.headline}</div>
-                  <p className="text-xs text-slate-300 leading-relaxed">{ins.explanation}</p>
+
+                  <div className="space-y-2 text-xs">
+                    <div>
+                      <span className="text-[11px] font-medium text-slate-400 block">
+                        What Was Detected
+                      </span>
+                      <p className="text-slate-200 leading-relaxed">{ins.whatDetected}</p>
+                    </div>
+                    <div>
+                      <span className="text-[11px] font-medium text-slate-400 block">
+                        Why It Matters
+                      </span>
+                      <p className="text-slate-300 leading-relaxed">{ins.whyItMatters}</p>
+                    </div>
+                  </div>
                 </div>
 
-                <div className="pt-2.5 border-t border-[#1E2532] space-y-1.5 text-[11px]">
-                  <div className="text-slate-500 font-mono">
-                    Recorded Basis: {ins.recordedBasis}
+                <div className="pt-2.5 border-t border-[#1E2532] space-y-2 text-[11px]">
+                  <div>
+                    <span className="text-slate-500 block">Supporting Inventory Data</span>
+                    <span className="text-slate-300 font-mono">{ins.supportingData}</span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-cyan-400">
-                    <span>Suggested Action: {ins.recommendedAction}</span>
+                  <div>
+                    <span className="text-slate-500 block">Potential Financial Impact</span>
+                    <span className="text-amber-300/90 font-mono">{ins.financialImpact}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-cyan-400 pt-1">
+                    <span>
+                      <strong className="font-medium text-slate-400">Recommended Action: </strong>
+                      {ins.recommendedAction}
+                    </span>
                     {(ins.category === 'Out of Stock' || ins.category === 'Low Stock') && (
                       <button
                         type="button"
