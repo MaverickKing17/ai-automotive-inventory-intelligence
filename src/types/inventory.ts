@@ -257,6 +257,8 @@ export interface ProductForecast {
   averageDailyUsage: number;
   averageMonthlyUsage: number;
   estimatedDaysRemaining: number | null;
+  inboundAdjustedDaysRemaining: number | null;
+  coveredByInboundStock: boolean;
   projectedStockoutDate: string | null;
   confidence: ForecastConfidence;
   dataQualityWarning: string | null;

@@ -96,7 +96,11 @@ export function computeForecasts(
     .filter((p) => p.status !== 'Archived')
     .map((product) => {
       const productMovements = movements
-        .filter((m) => m.productId === product.id)
+        .filter((m) => {
+          if (m.productId !== product.id) return false;
+          const t = new Date(m.occurredAt).getTime();
+          return Number.isFinite(t) && t <= now;
+        })
         .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
 
       const lastMovementDate = productMovements[0]?.occurredAt ?? null;
@@ -104,9 +108,11 @@ export function computeForecasts(
         ? Math.max(0, Math.floor((now - new Date(lastMovementDate).getTime()) / MS_PER_DAY))
         : null;
 
-      const consumptionEvents = productMovements.filter(
-        (m) => m.type === 'REPAIR_CONSUMED' && new Date(m.occurredAt).getTime() >= cutoff
-      );
+      const consumptionEvents = productMovements.filter((m) => {
+        if (m.type !== 'REPAIR_CONSUMED') return false;
+        const t = new Date(m.occurredAt).getTime();
+        return t >= cutoff && t <= now;
+      });
 
       const totalConsumedInWindow = consumptionEvents.reduce(
         (sum, m) => sum + Math.abs(m.quantityDelta),
@@ -114,60 +120,110 @@ export function computeForecasts(
       );
 
       const createdTime = new Date(product.createdAt).getTime();
-      const productAgeDays = Math.max(1, Math.floor((now - createdTime) / MS_PER_DAY));
-      const observationDays = Math.min(windowDays, productAgeDays);
+      const validCreatedTime = Number.isFinite(createdTime) ? createdTime : now;
 
+      const latestEvent = consumptionEvents[0];
       const earliestEvent = consumptionEvents[consumptionEvents.length - 1];
-      const historySpanDays = earliestEvent
-        ? Math.max(1, Math.ceil((now - new Date(earliestEvent.occurredAt).getTime()) / MS_PER_DAY))
-        : 0;
+      const latestEventTime = latestEvent ? new Date(latestEvent.occurredAt).getTime() : null;
+      const earliestEventTime = earliestEvent ? new Date(earliestEvent.occurredAt).getTime() : null;
+
+      const observationDays =
+        earliestEventTime !== null
+          ? Math.min(
+              windowDays,
+              Math.max(
+                7,
+                Math.round((now - Math.max(earliestEventTime, validCreatedTime)) / MS_PER_DAY)
+              )
+            )
+          : Math.min(windowDays, Math.max(7, Math.floor((now - validCreatedTime) / MS_PER_DAY)));
+
+      const spanDaysExact =
+        latestEventTime !== null && earliestEventTime !== null
+          ? Math.max(0, (latestEventTime - earliestEventTime) / MS_PER_DAY)
+          : 0;
+      const historySpanDays = consumptionEvents.length > 0 ? Math.max(1, Math.round(spanDaysExact)) : 0;
+      const daysSinceMostRecent =
+        latestEventTime !== null ? (now - latestEventTime) / MS_PER_DAY : null;
 
       const averageDailyUsage =
-        totalConsumedInWindow > 0 ? totalConsumedInWindow / Math.max(1, observationDays) : 0;
+        totalConsumedInWindow > 0 ? totalConsumedInWindow / observationDays : 0;
       const averageMonthlyUsage = averageDailyUsage * 30.4;
 
       const availableQuantity = getAvailableQuantity(product);
       const quantityOnOrder = getQuantityOnOrder(product.id, purchaseOrders);
 
-      const estimatedDaysRemaining =
-        averageDailyUsage > 0 ? Math.round((availableQuantity / averageDailyUsage) * 10) / 10 : null;
+      let confidence: ForecastConfidence = 'Unavailable';
+      if (consumptionEvents.length === 0) {
+        confidence = 'Unavailable';
+      } else if (
+        consumptionEvents.length >= 6 &&
+        daysSinceMostRecent !== null &&
+        daysSinceMostRecent <= 21 &&
+        spanDaysExact >= 45
+      ) {
+        confidence = 'High';
+      } else if (
+        consumptionEvents.length >= 3 &&
+        daysSinceMostRecent !== null &&
+        daysSinceMostRecent <= 30
+      ) {
+        confidence = 'Medium';
+      } else {
+        confidence = 'Preliminary';
+      }
 
-      const projectedStockoutDate =
+      const isReliable = confidence === 'High' || confidence === 'Medium';
+
+      const estimatedDaysRemaining =
+        isReliable && averageDailyUsage > 0
+          ? Math.round((availableQuantity / averageDailyUsage) * 10) / 10
+          : null;
+
+      const inboundAdjustedDaysRemaining =
+        isReliable && averageDailyUsage > 0
+          ? Math.round(((availableQuantity + quantityOnOrder) / averageDailyUsage) * 10) / 10
+          : null;
+
+      let earliestInboundEtaDate: string | null = null;
+      if (quantityOnOrder > 0) {
+        for (const po of purchaseOrders) {
+          if (po.status !== 'Ordered' && po.status !== 'Partially Received') continue;
+          const hasRemaining = po.lines.some(
+            (l) => l.productId === product.id && l.orderedQty - l.receivedQty > 0
+          );
+          if (!hasRemaining) continue;
+          const datePart = po.expectedDeliveryDate?.slice(0, 10);
+          if (!datePart || Number.isNaN(new Date(datePart).getTime())) continue;
+          if (earliestInboundEtaDate === null || datePart < earliestInboundEtaDate) {
+            earliestInboundEtaDate = datePart;
+          }
+        }
+      }
+
+      const availableStockoutDate =
         estimatedDaysRemaining !== null
           ? new Date(now + estimatedDaysRemaining * MS_PER_DAY).toISOString().slice(0, 10)
           : null;
 
-      let confidence: ForecastConfidence = 'Unavailable';
-      let dataQualityWarning: string | null = null;
+      const coveredByInboundStock =
+        isReliable &&
+        quantityOnOrder > 0 &&
+        earliestInboundEtaDate !== null &&
+        availableStockoutDate !== null &&
+        earliestInboundEtaDate <= availableStockoutDate;
 
-      if (consumptionEvents.length === 0) {
-        confidence = 'Unavailable';
-        dataQualityWarning =
-          'No repair consumption transactions recorded in the selected window; forecast is unavailable.';
-      } else if (consumptionEvents.length === 1 || historySpanDays < 21) {
-        confidence = 'Preliminary';
-        dataQualityWarning = `Preliminary estimate based on ${consumptionEvents.length} consumption record(s) over ${historySpanDays} day(s). Record more jobs for reliable trend modeling.`;
-      } else if (consumptionEvents.length >= 4 && historySpanDays >= 45) {
-        confidence = 'High';
-      } else {
-        confidence = 'Medium';
-        dataQualityWarning = `Moderate history (${consumptionEvents.length} consumption events across ${historySpanDays} days).`;
-      }
+      const projectedStockoutDate =
+        isReliable && !coveredByInboundStock && inboundAdjustedDaysRemaining !== null
+          ? new Date(now + inboundAdjustedDaysRemaining * MS_PER_DAY).toISOString().slice(0, 10)
+          : null;
 
-      let seasonalNote: string | null = null;
-      if (
-        (product.category === 'Batteries' || product.category === 'Wipers') &&
-        consumptionEvents.length >= 2
-      ) {
-        seasonalNote =
-          'Ontario winter cold snaps and freezing rain typically increase demand; recent usage reflects seasonal uptick.';
-      } else if (
-        (product.category === 'Brake Pads' || product.category === 'Brake Rotors') &&
-        consumptionEvents.length >= 2
-      ) {
-        seasonalNote =
-          'Winter road salt corrosion drives elevated GTA brake service volume through winter and spring.';
-      }
+      const dataQualityWarning =
+        confidence === 'Unavailable' || confidence === 'Preliminary'
+          ? 'Insufficient historical data for a reliable forecast.'
+          : null;
+
+      const seasonalNote: string | null = null;
 
       return {
         productId: product.id,
@@ -183,6 +239,8 @@ export function computeForecasts(
         averageDailyUsage: Math.round(averageDailyUsage * 100) / 100,
         averageMonthlyUsage: Math.round(averageMonthlyUsage * 10) / 10,
         estimatedDaysRemaining,
+        inboundAdjustedDaysRemaining,
+        coveredByInboundStock,
         projectedStockoutDate,
         confidence,
         dataQualityWarning,

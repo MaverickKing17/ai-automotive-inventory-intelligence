@@ -20,10 +20,12 @@ export const ForecastingPage: React.FC = () => {
     () =>
       computeForecasts(visibleProducts, state.movements, state.purchaseOrders, windowDays).sort(
         (a, b) => {
-          if (a.estimatedDaysRemaining === null && b.estimatedDaysRemaining === null) return 0;
-          if (a.estimatedDaysRemaining === null) return 1;
-          if (b.estimatedDaysRemaining === null) return -1;
-          return a.estimatedDaysRemaining - b.estimatedDaysRemaining;
+          const aDays = a.inboundAdjustedDaysRemaining ?? a.estimatedDaysRemaining;
+          const bDays = b.inboundAdjustedDaysRemaining ?? b.estimatedDaysRemaining;
+          if (aDays === null && bDays === null) return 0;
+          if (aDays === null) return 1;
+          if (bDays === null) return -1;
+          return aDays - bDays;
         }
       ),
     [visibleProducts, state.movements, state.purchaseOrders, windowDays]
@@ -51,7 +53,10 @@ export const ForecastingPage: React.FC = () => {
   };
 
   const upcomingShortages = forecasts.filter(
-    (f) => f.estimatedDaysRemaining !== null && f.estimatedDaysRemaining <= 21
+    (f) =>
+      f.inboundAdjustedDaysRemaining !== null &&
+      !f.coveredByInboundStock &&
+      f.inboundAdjustedDaysRemaining <= 21
   ).length;
 
   const preliminaryCount = forecasts.filter(
@@ -120,7 +125,7 @@ export const ForecastingPage: React.FC = () => {
             {upcomingShortages} SKU(s)
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            Estimated from current available stock ÷ daily usage.
+            Estimated from inbound-adjusted stock (available + on order) ÷ daily usage.
           </div>
         </div>
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
@@ -142,6 +147,7 @@ export const ForecastingPage: React.FC = () => {
               <tr className="bg-[#171C26] border-b border-[#222936] text-[11px] font-medium text-slate-400">
                 <th className="py-3 px-4">SKU / Part</th>
                 <th className="py-3 px-3 text-right">Available</th>
+                <th className="py-3 px-3 text-right">On Order</th>
                 <th className="py-3 px-3">Historical Data Period</th>
                 <th className="py-3 px-3 text-right">Avg Daily / Monthly</th>
                 <th className="py-3 px-3 text-right">Est. Days Left</th>
@@ -151,73 +157,102 @@ export const ForecastingPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E2532]">
-              {filtered.map((f) => (
-                <tr key={f.productId} className="hover:bg-[#171C26]">
-                  <td className="py-3 px-4">
-                    <div className="font-mono text-[11px] text-cyan-400">{f.sku}</div>
-                    <div className="text-slate-100 font-medium line-clamp-1 max-w-[210px]">
-                      {f.productName}
-                    </div>
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
-                    {f.availableQuantity}
-                  </td>
-                  <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                    <div>
-                      {f.observationDays}d basis · {f.totalConsumedInWindow} used ({f.consumptionEvents}x)
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      {f.historySpanDays > 0
-                        ? `${f.historySpanDays}d active history span`
-                        : 'No consumption history'}
-                    </div>
-                  </td>
-                  <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                    <div>{f.averageDailyUsage.toFixed(2)}/d</div>
-                    <div className="text-[11px] text-slate-400">{f.averageMonthlyUsage.toFixed(1)}/mo</div>
-                  </td>
-                  <td
-                    className={`py-3 px-3 text-right font-mono tabular-nums font-semibold ${
-                      f.estimatedDaysRemaining === null
-                        ? 'text-slate-500'
-                        : f.estimatedDaysRemaining <= 7
-                        ? 'text-rose-400'
-                        : f.estimatedDaysRemaining <= 21
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
-                    }`}
-                  >
-                    {f.estimatedDaysRemaining !== null ? `${f.estimatedDaysRemaining}d` : '—'}
-                  </td>
-                  <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                    {f.projectedStockoutDate ?? 'Unavailable'}
-                  </td>
-                  <td className="py-3 px-3 whitespace-nowrap">
-                    <span className={`font-semibold ${confidenceColor(f.confidence)}`}>
-                      {f.confidence}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-[11px] text-slate-400 max-w-[300px] space-y-1">
-                    {f.dataQualityWarning && (
-                      <div className="flex items-start gap-1.5 text-amber-300/90">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>{f.dataQualityWarning}</span>
+              {filtered.map((f) => {
+                const effectiveDays = f.inboundAdjustedDaysRemaining ?? f.estimatedDaysRemaining;
+                return (
+                  <tr key={f.productId} className="hover:bg-[#171C26]">
+                    <td className="py-3 px-4">
+                      <div className="font-mono text-[11px] text-cyan-400">{f.sku}</div>
+                      <div className="text-slate-100 font-medium line-clamp-1 max-w-[210px]">
+                        {f.productName}
                       </div>
-                    )}
-                    {f.seasonalNote && (
-                      <div className="flex items-start gap-1.5 text-cyan-300/90">
-                        <TrendingUp className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span>{f.seasonalNote}</span>
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
+                      {f.availableQuantity}
+                    </td>
+                    <td
+                      className={`py-3 px-3 text-right font-mono tabular-nums ${
+                        f.quantityOnOrder > 0 ? 'text-cyan-400 font-medium' : 'text-slate-500'
+                      }`}
+                    >
+                      {f.quantityOnOrder}
+                    </td>
+                    <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                      <div>
+                        {f.observationDays}d basis · {f.totalConsumedInWindow} used ({f.consumptionEvents}x)
                       </div>
-                    )}
-                    {!f.dataQualityWarning && !f.seasonalNote && (
-                      <span className="text-slate-500">
-                        {f.consumptionEvents} repair consumption events across {f.historySpanDays} days.
+                      <div className="text-[11px] text-slate-500">
+                        {f.historySpanDays > 0
+                          ? `${f.historySpanDays}d active history span`
+                          : 'No consumption history'}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                      <div>{f.averageDailyUsage.toFixed(2)}/d</div>
+                      <div className="text-[11px] text-slate-400">{f.averageMonthlyUsage.toFixed(1)}/mo</div>
+                    </td>
+                    <td
+                      className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                        effectiveDays === null
+                          ? 'text-slate-500 font-semibold'
+                          : f.coveredByInboundStock
+                          ? 'text-emerald-400 font-semibold'
+                          : effectiveDays <= 7
+                          ? 'text-rose-400 font-semibold'
+                          : effectiveDays <= 21
+                          ? 'text-amber-400 font-semibold'
+                          : 'text-emerald-400 font-semibold'
+                      }`}
+                    >
+                      {f.estimatedDaysRemaining !== null && f.inboundAdjustedDaysRemaining !== null ? (
+                        <div>
+                          <div>{f.estimatedDaysRemaining}d avail</div>
+                          <div className="text-[11px] font-normal text-cyan-400">
+                            {f.inboundAdjustedDaysRemaining}d w/ inbound
+                          </div>
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                      {f.confidence === 'Preliminary' || f.confidence === 'Unavailable' ? (
+                        <span className="text-slate-500">—</span>
+                      ) : f.coveredByInboundStock ? (
+                        <span className="font-sans font-medium text-emerald-400">
+                          Covered by inbound stock
+                        </span>
+                      ) : (
+                        f.projectedStockoutDate ?? '—'
+                      )}
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <span className={`font-semibold ${confidenceColor(f.confidence)}`}>
+                        {f.confidence}
                       </span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="py-3 px-4 text-[11px] text-slate-400 max-w-[300px] space-y-1">
+                      {f.dataQualityWarning && (
+                        <div className="flex items-start gap-1.5 text-amber-300/90">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{f.dataQualityWarning}</span>
+                        </div>
+                      )}
+                      {f.seasonalNote && (
+                        <div className="flex items-start gap-1.5 text-cyan-300/90">
+                          <TrendingUp className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{f.seasonalNote}</span>
+                        </div>
+                      )}
+                      {!f.dataQualityWarning && !f.seasonalNote && (
+                        <span className="text-slate-500">
+                          {f.consumptionEvents} repair consumption events across {f.historySpanDays} days.
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
