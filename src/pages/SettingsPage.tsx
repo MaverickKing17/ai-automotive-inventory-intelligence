@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { RotateCcw, Shield, UserCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, RotateCcw, Shield, UserCheck } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
 import {
   CANADIAN_POSTAL_REGEX,
@@ -40,6 +40,23 @@ export const SettingsPage: React.FC = () => {
   });
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setShopForm({
+      shopName: state.settings.shopName,
+      legalName: state.settings.legalName,
+      address: state.settings.address,
+      city: state.settings.city,
+      province: state.settings.province,
+      postalCode: state.settings.postalCode,
+      phone: state.settings.phone,
+      measurementSystem: state.settings.measurementSystem,
+      timezone: state.settings.timezone,
+      dateFormat: state.settings.dateFormat,
+      taxConfig: state.settings.taxConfig,
+    });
+  }, [state.settings]);
 
   const handleProvinceChange = (prov: CanadianProvince) => {
     setShopForm({
@@ -105,17 +122,31 @@ export const SettingsPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            resetDemoData();
-            setFeedback({ type: 'ok', text: 'Restored original North York GTA DEMO DATA dataset.' });
-          }}
-          className="px-3.5 py-2 rounded-md text-xs font-medium border border-[#2D3648] bg-[#141923] text-slate-200 hover:border-amber-500/50 hover:text-amber-300 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start md:self-auto"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset Demo Data
-        </button>
+        <div className="flex flex-col items-start md:items-end gap-1 self-start md:self-auto">
+          <button
+            type="button"
+            disabled={!can('EDIT_SETTINGS')}
+            onClick={() => {
+              if (!can('EDIT_SETTINGS')) {
+                setFeedback({
+                  type: 'err',
+                  text: `Role "${activeUser.role}" does not have permission (EDIT_SETTINGS) to reset demo data.`,
+                });
+                return;
+              }
+              setResetConfirmOpen(true);
+            }}
+            className="px-3.5 py-2 rounded-md text-xs font-medium border border-[#2D3648] bg-[#141923] text-slate-200 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset Demo Data
+          </button>
+          {!can('EDIT_SETTINGS') && (
+            <span className="text-[11px] text-amber-400/90">
+              Requires EDIT_SETTINGS permission (Owner role).
+            </span>
+          )}
+        </div>
       </div>
 
       {feedback && (
@@ -391,6 +422,52 @@ export const SettingsPage: React.FC = () => {
           </form>
         )}
       </div>
+
+      {resetConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="bg-[#12161E] border border-[#262E3D] rounded-lg w-full max-w-md p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-2">
+                <h2 className="text-base font-display font-semibold text-slate-100">
+                  Reset Demo Data
+                </h2>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  This permanently deletes all current inventory, movements, purchase orders and settings in this browser and restores the demo dataset. There is no undo and no backup.
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-[#222936] flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setResetConfirmOpen(false)}
+                className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648] hover:bg-[#1A202C]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = resetDemoData();
+                  setResetConfirmOpen(false);
+                  if (!res.ok) {
+                    setFeedback({ type: 'err', text: res.error });
+                  } else {
+                    setFeedback({
+                      type: 'ok',
+                      text: 'Restored original North York GTA DEMO DATA dataset.',
+                    });
+                  }
+                }}
+                className="px-4 py-2 rounded-md text-xs font-semibold bg-rose-500 text-slate-950 hover:bg-rose-400"
+              >
+                Delete and reset
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

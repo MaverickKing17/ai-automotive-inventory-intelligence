@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import { CreateProductInput, useInventoryStore } from '../../context/InventoryStore';
+import {
+  CreateProductInput,
+  ProductNumericField,
+  useInventoryStore,
+  validateProductValues,
+} from '../../context/InventoryStore';
 import { PartCategory, Product, UnitOfMeasure } from '../../types/inventory';
 
 const CATEGORIES: PartCategory[] = [
@@ -33,11 +38,20 @@ interface ProductModalProps {
   onClose: () => void;
 }
 
+type NumericInputStrings = Record<ProductNumericField, string>;
+
+function parseStrictNumber(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return NaN;
+  return Number(trimmed);
+}
+
 export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct, onClose }) => {
   const { state, addProduct, updateProduct } = useInventoryStore();
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<ProductNumericField, string>>>({});
 
-  const [form, setForm] = useState<CreateProductInput>({
+  const [form, setForm] = useState<Omit<CreateProductInput, ProductNumericField>>({
     name: '',
     sku: '',
     manufacturerPartNumber: '',
@@ -49,21 +63,25 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
     metricEquivalent: '',
     imperialEquivalent: '',
     locationId: state.locations[0]?.id ?? 'loc-north-york',
-    quantityOnHand: 0,
-    reservedQuantity: 0,
-    minStockThreshold: 4,
-    reorderPoint: 8,
-    safetyStockLevel: 4,
-    maxStockLevel: 24,
     supplierId: state.suppliers[0]?.id ?? '',
-    purchaseCostCad: 0,
-    sellingPriceCad: 0,
     storageLocation: '',
+  });
+
+  const [numStrings, setNumStrings] = useState<NumericInputStrings>({
+    quantityOnHand: '0',
+    reservedQuantity: '0',
+    minStockThreshold: '4',
+    reorderPoint: '8',
+    safetyStockLevel: '4',
+    maxStockLevel: '24',
+    purchaseCostCad: '0',
+    sellingPriceCad: '0',
   });
 
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setFieldErrors({});
     if (editingProduct) {
       setForm({
         name: editingProduct.name,
@@ -77,16 +95,18 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
         metricEquivalent: editingProduct.metricEquivalent ?? '',
         imperialEquivalent: editingProduct.imperialEquivalent ?? '',
         locationId: editingProduct.locationId,
-        quantityOnHand: editingProduct.quantityOnHand,
-        reservedQuantity: editingProduct.reservedQuantity,
-        minStockThreshold: editingProduct.minStockThreshold,
-        reorderPoint: editingProduct.reorderPoint,
-        safetyStockLevel: editingProduct.safetyStockLevel,
-        maxStockLevel: editingProduct.maxStockLevel,
         supplierId: editingProduct.supplierId,
-        purchaseCostCad: editingProduct.purchaseCostCad,
-        sellingPriceCad: editingProduct.sellingPriceCad,
         storageLocation: editingProduct.storageLocation,
+      });
+      setNumStrings({
+        quantityOnHand: String(editingProduct.quantityOnHand),
+        reservedQuantity: String(editingProduct.reservedQuantity),
+        minStockThreshold: String(editingProduct.minStockThreshold),
+        reorderPoint: String(editingProduct.reorderPoint),
+        safetyStockLevel: String(editingProduct.safetyStockLevel),
+        maxStockLevel: String(editingProduct.maxStockLevel),
+        purchaseCostCad: String(editingProduct.purchaseCostCad),
+        sellingPriceCad: String(editingProduct.sellingPriceCad),
       });
     } else {
       setForm({
@@ -104,34 +124,80 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
           state.activeLocationId !== 'ALL'
             ? state.activeLocationId
             : state.locations[0]?.id ?? 'loc-north-york',
-        quantityOnHand: 0,
-        reservedQuantity: 0,
-        minStockThreshold: 4,
-        reorderPoint: 8,
-        safetyStockLevel: 4,
-        maxStockLevel: 24,
         supplierId: state.suppliers[0]?.id ?? '',
-        purchaseCostCad: 0,
-        sellingPriceCad: 0,
         storageLocation: '',
+      });
+      setNumStrings({
+        quantityOnHand: '0',
+        reservedQuantity: '0',
+        minStockThreshold: '4',
+        reorderPoint: '8',
+        safetyStockLevel: '4',
+        maxStockLevel: '24',
+        purchaseCostCad: '0',
+        sellingPriceCad: '0',
       });
     }
   }, [open, editingProduct, state.activeLocationId, state.locations, state.suppliers]);
 
   if (!open) return null;
 
+  const setNumField = (key: ProductNumericField, value: string) => {
+    setNumStrings((prev) => ({ ...prev, [key]: value }));
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setFieldErrors({});
+
+    if (!form.name.trim() || !form.sku.trim()) {
+      setError('Product name and SKU are required.');
+      return;
+    }
+
+    const parsedNumbers = {
+      quantityOnHand: editingProduct
+        ? editingProduct.quantityOnHand
+        : parseStrictNumber(numStrings.quantityOnHand),
+      reservedQuantity: editingProduct
+        ? editingProduct.reservedQuantity
+        : parseStrictNumber(numStrings.reservedQuantity),
+      minStockThreshold: parseStrictNumber(numStrings.minStockThreshold),
+      reorderPoint: parseStrictNumber(numStrings.reorderPoint),
+      safetyStockLevel: parseStrictNumber(numStrings.safetyStockLevel),
+      maxStockLevel: parseStrictNumber(numStrings.maxStockLevel),
+      purchaseCostCad: parseStrictNumber(numStrings.purchaseCostCad),
+      sellingPriceCad: parseStrictNumber(numStrings.sellingPriceCad),
+    };
+
+    const validation = validateProductValues(parsedNumbers);
+    if (!validation.valid) {
+      setFieldErrors(validation.fieldErrors);
+      setError(validation.error);
+      return;
+    }
+
+    const payload: CreateProductInput = {
+      ...form,
+      ...parsedNumbers,
+    };
+
     if (editingProduct) {
-      const res = updateProduct(editingProduct.id, form);
+      const res = updateProduct(editingProduct.id, payload);
       if (!res.ok) {
         setError(res.error);
         return;
       }
       onClose();
     } else {
-      const res = addProduct(form);
+      const res = addProduct(payload);
       if (!res.ok) {
         setError(res.error);
         return;
@@ -139,6 +205,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
       onClose();
     }
   };
+
+  const inputBorderClass = (field: ProductNumericField) =>
+    fieldErrors[field]
+      ? 'border-rose-500 focus:border-rose-400'
+      : 'border-[#2A3344] focus:border-cyan-500';
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
@@ -164,7 +235,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
+        <form noValidate onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
           {error && (
             <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
               {error}
@@ -339,14 +410,17 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                 </label>
                 <input
                   type="number"
-                  min={0}
+                  step="1"
                   disabled={Boolean(editingProduct)}
-                  value={form.quantityOnHand}
-                  onChange={(e) =>
-                    setForm({ ...form, quantityOnHand: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-50"
+                  value={numStrings.quantityOnHand}
+                  onChange={(e) => setNumField('quantityOnHand', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-50 focus:outline-none ${inputBorderClass(
+                    'quantityOnHand'
+                  )}`}
                 />
+                {fieldErrors.quantityOnHand && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.quantityOnHand}</p>
+                )}
               </div>
 
               <div>
@@ -355,94 +429,113 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                 </label>
                 <input
                   type="number"
-                  min={0}
+                  step="1"
                   disabled={Boolean(editingProduct)}
-                  value={form.reservedQuantity}
-                  onChange={(e) =>
-                    setForm({ ...form, reservedQuantity: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-50"
+                  value={numStrings.reservedQuantity}
+                  onChange={(e) => setNumField('reservedQuantity', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-50 focus:outline-none ${inputBorderClass(
+                    'reservedQuantity'
+                  )}`}
                 />
+                {fieldErrors.reservedQuantity && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.reservedQuantity}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Min Threshold</label>
                 <input
                   type="number"
-                  min={0}
-                  value={form.minStockThreshold}
-                  onChange={(e) =>
-                    setForm({ ...form, minStockThreshold: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  step="1"
+                  value={numStrings.minStockThreshold}
+                  onChange={(e) => setNumField('minStockThreshold', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'minStockThreshold'
+                  )}`}
                 />
+                {fieldErrors.minStockThreshold && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.minStockThreshold}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Reorder Point</label>
                 <input
                   type="number"
-                  min={0}
-                  value={form.reorderPoint}
-                  onChange={(e) =>
-                    setForm({ ...form, reorderPoint: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  step="1"
+                  value={numStrings.reorderPoint}
+                  onChange={(e) => setNumField('reorderPoint', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'reorderPoint'
+                  )}`}
                 />
+                {fieldErrors.reorderPoint && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.reorderPoint}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Safety Stock</label>
                 <input
                   type="number"
-                  min={0}
-                  value={form.safetyStockLevel}
-                  onChange={(e) =>
-                    setForm({ ...form, safetyStockLevel: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  step="1"
+                  value={numStrings.safetyStockLevel}
+                  onChange={(e) => setNumField('safetyStockLevel', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'safetyStockLevel'
+                  )}`}
                 />
+                {fieldErrors.safetyStockLevel && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.safetyStockLevel}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Max Stock Level</label>
                 <input
                   type="number"
-                  min={0}
-                  value={form.maxStockLevel}
-                  onChange={(e) =>
-                    setForm({ ...form, maxStockLevel: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  step="1"
+                  value={numStrings.maxStockLevel}
+                  onChange={(e) => setNumField('maxStockLevel', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'maxStockLevel'
+                  )}`}
                 />
+                {fieldErrors.maxStockLevel && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.maxStockLevel}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Purchase Cost (CAD)</label>
                 <input
                   type="number"
-                  min={0}
                   step="0.01"
-                  value={form.purchaseCostCad}
-                  onChange={(e) =>
-                    setForm({ ...form, purchaseCostCad: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  value={numStrings.purchaseCostCad}
+                  onChange={(e) => setNumField('purchaseCostCad', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'purchaseCostCad'
+                  )}`}
                 />
+                {fieldErrors.purchaseCostCad && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.purchaseCostCad}</p>
+                )}
               </div>
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Selling Price (CAD)</label>
                 <input
                   type="number"
-                  min={0}
                   step="0.01"
-                  value={form.sellingPriceCad}
-                  onChange={(e) =>
-                    setForm({ ...form, sellingPriceCad: Math.max(0, Number(e.target.value)) })
-                  }
-                  className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100"
+                  value={numStrings.sellingPriceCad}
+                  onChange={(e) => setNumField('sellingPriceCad', e.target.value)}
+                  className={`w-full bg-[#0D1117] border rounded-md px-2.5 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none ${inputBorderClass(
+                    'sellingPriceCad'
+                  )}`}
                 />
+                {fieldErrors.sellingPriceCad && (
+                  <p className="text-[11px] text-rose-400 mt-1">{fieldErrors.sellingPriceCad}</p>
+                )}
               </div>
             </div>
           </div>

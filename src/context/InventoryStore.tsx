@@ -16,8 +16,86 @@ import {
   ShopLocation,
   ShopSettings,
   ShopUser,
+  StockMovement,
   Supplier,
 } from '../types/inventory';
+
+export type ProductNumericField =
+  | 'quantityOnHand'
+  | 'reservedQuantity'
+  | 'minStockThreshold'
+  | 'reorderPoint'
+  | 'safetyStockLevel'
+  | 'maxStockLevel'
+  | 'purchaseCostCad'
+  | 'sellingPriceCad';
+
+export interface ProductNumericValues {
+  quantityOnHand: number;
+  reservedQuantity: number;
+  minStockThreshold: number;
+  reorderPoint: number;
+  safetyStockLevel: number;
+  maxStockLevel: number;
+  purchaseCostCad: number;
+  sellingPriceCad: number;
+}
+
+export function validateProductValues(
+  values: ProductNumericValues
+):
+  | { valid: true }
+  | { valid: false; error: string; fieldErrors: Partial<Record<ProductNumericField, string>> } {
+  const fieldErrors: Partial<Record<ProductNumericField, string>> = {};
+
+  const checkNonNeg = (key: ProductNumericField, label: string) => {
+    const val = values[key];
+    if (!Number.isFinite(val) || Number.isNaN(val)) {
+      fieldErrors[key] = `${label} must be a valid number.`;
+    } else if (val < 0) {
+      fieldErrors[key] = `${label} cannot be negative.`;
+    }
+  };
+
+  checkNonNeg('quantityOnHand', 'Quantity on hand');
+  checkNonNeg('reservedQuantity', 'Reserved quantity');
+  checkNonNeg('minStockThreshold', 'Minimum threshold');
+  checkNonNeg('reorderPoint', 'Reorder point');
+  checkNonNeg('safetyStockLevel', 'Safety stock');
+  checkNonNeg('maxStockLevel', 'Max stock level');
+  checkNonNeg('purchaseCostCad', 'Purchase cost (CAD)');
+  checkNonNeg('sellingPriceCad', 'Selling price (CAD)');
+
+  if (!fieldErrors.quantityOnHand && !fieldErrors.reservedQuantity) {
+    if (values.reservedQuantity > values.quantityOnHand) {
+      fieldErrors.reservedQuantity = `Reserved quantity (${values.reservedQuantity}) cannot exceed quantity on hand (${values.quantityOnHand}).`;
+    }
+  }
+
+  if (!fieldErrors.minStockThreshold && !fieldErrors.reorderPoint) {
+    if (values.minStockThreshold > values.reorderPoint) {
+      fieldErrors.minStockThreshold = `Minimum threshold (${values.minStockThreshold}) must be <= reorder point (${values.reorderPoint}).`;
+    }
+  }
+
+  if (!fieldErrors.reorderPoint && !fieldErrors.maxStockLevel) {
+    if (values.reorderPoint > values.maxStockLevel) {
+      fieldErrors.reorderPoint = `Reorder point (${values.reorderPoint}) must be <= max stock level (${values.maxStockLevel}).`;
+    }
+  }
+
+  if (!fieldErrors.safetyStockLevel && !fieldErrors.maxStockLevel) {
+    if (values.safetyStockLevel > values.maxStockLevel) {
+      fieldErrors.safetyStockLevel = `Safety stock (${values.safetyStockLevel}) must be <= max stock level (${values.maxStockLevel}).`;
+    }
+  }
+
+  const orderedErrors = Object.values(fieldErrors).filter(Boolean) as string[];
+  if (orderedErrors.length > 0) {
+    return { valid: false, error: orderedErrors[0], fieldErrors };
+  }
+  return { valid: true };
+}
 
 const STORAGE_KEY = 'bayledger_prototype_state_v1';
 
@@ -72,7 +150,7 @@ interface InventoryContextValue {
   addOrUpdateSupplier: (supplier: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => { ok: true } | { ok: false; error: string };
   updateSettings: (patch: Partial<ShopSettings>) => { ok: true } | { ok: false; error: string };
   addLocation: (loc: Omit<ShopLocation, 'id' | 'shopId'>) => { ok: true } | { ok: false; error: string };
-  resetDemoData: () => void;
+  resetDemoData: () => { ok: true } | { ok: false; error: string };
   getOnOrderQty: (productId: string) => number;
   getAvailableQty: (product: Product) => number;
 }
@@ -140,8 +218,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (state.products.some((p) => p.sku.toUpperCase() === skuTrimmed)) {
         return { ok: false as const, error: `SKU "${skuTrimmed}" already exists in the ledger.` };
       }
-      if (input.quantityOnHand < 0 || input.purchaseCostCad < 0) {
-        return { ok: false as const, error: 'Quantities and CAD cost cannot be negative.' };
+      const validation = validateProductValues(input);
+      if (!validation.valid) {
+        return { ok: false as const, error: validation.error };
       }
 
       const nowIso = new Date().toISOString();
@@ -185,6 +264,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 absoluteQuantity: newProduct.quantityOnHand,
                 previousOnHand: 0,
                 newOnHand: newProduct.quantityOnHand,
+                previousReserved: 0,
+                newReserved: newProduct.reservedQuantity,
                 unitCostCad: newProduct.purchaseCostCad,
                 occurredAt: nowIso,
                 userId: activeUser.id,
@@ -216,6 +297,34 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       const existing = state.products.find((p) => p.id === id);
       if (!existing) return { ok: false as const, error: 'Product not found.' };
+
+      if (
+        patch.quantityOnHand !== undefined &&
+        (!Number.isFinite(patch.quantityOnHand) || Number.isNaN(patch.quantityOnHand) || patch.quantityOnHand < 0)
+      ) {
+        return { ok: false as const, error: 'Quantity on hand cannot be negative or invalid.' };
+      }
+      if (
+        patch.reservedQuantity !== undefined &&
+        (!Number.isFinite(patch.reservedQuantity) || Number.isNaN(patch.reservedQuantity) || patch.reservedQuantity < 0)
+      ) {
+        return { ok: false as const, error: 'Reserved quantity cannot be negative or invalid.' };
+      }
+
+      const candidate: ProductNumericValues = {
+        quantityOnHand: existing.quantityOnHand,
+        reservedQuantity: existing.reservedQuantity,
+        minStockThreshold: patch.minStockThreshold ?? existing.minStockThreshold,
+        reorderPoint: patch.reorderPoint ?? existing.reorderPoint,
+        safetyStockLevel: patch.safetyStockLevel ?? existing.safetyStockLevel,
+        maxStockLevel: patch.maxStockLevel ?? existing.maxStockLevel,
+        purchaseCostCad: patch.purchaseCostCad ?? existing.purchaseCostCad,
+        sellingPriceCad: patch.sellingPriceCad ?? existing.sellingPriceCad,
+      };
+      const validation = validateProductValues(candidate);
+      if (!validation.valid) {
+        return { ok: false as const, error: validation.error };
+      }
 
       const nowIso = new Date().toISOString();
       setState((prev) => ({
@@ -297,23 +406,60 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const nowIso = new Date().toISOString();
       const existingSkus = new Set(state.products.map((p) => p.sku.toUpperCase()));
       const newProducts: Product[] = [];
+      const openingMovements: StockMovement[] = [];
 
       for (const item of items) {
-        const sku = item.sku.toUpperCase();
+        const sku = item.sku.trim().toUpperCase();
+        if (!sku || !item.name.trim()) {
+          return { ok: false as const, error: 'Every imported product must include a valid SKU and Name.' };
+        }
+        const validation = validateProductValues(item);
+        if (!validation.valid) {
+          return { ok: false as const, error: `SKU ${sku}: ${validation.error}` };
+        }
         if (existingSkus.has(sku)) continue;
         existingSkus.add(sku);
-        newProducts.push({
+        const created: Product = {
           ...item,
           id: `prd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           sku,
+          name: item.name.trim(),
           createdAt: nowIso,
           updatedAt: nowIso,
-        });
+        };
+        newProducts.push(created);
+
+        if (created.quantityOnHand > 0) {
+          openingMovements.push({
+            id: `mov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-imp`,
+            shopId: created.shopId,
+            locationId: created.locationId,
+            productId: created.id,
+            sku: created.sku,
+            productName: created.name,
+            type: 'STOCK_ADJUSTMENT',
+            quantityDelta: created.quantityOnHand,
+            absoluteQuantity: created.quantityOnHand,
+            previousOnHand: 0,
+            newOnHand: created.quantityOnHand,
+            previousReserved: 0,
+            newReserved: created.reservedQuantity,
+            unitCostCad: created.purchaseCostCad,
+            occurredAt: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            reason: 'Initial SKU opening physical count (CSV import)',
+            referenceType: 'CYCLE_COUNT',
+            referenceCode: 'CSV-IMPORT',
+            isDemoData: created.isDemoData,
+          });
+        }
       }
 
       setState((prev) => ({
         ...prev,
         products: [...newProducts, ...prev.products],
+        movements: [...openingMovements, ...prev.movements],
         auditLogs: [
           {
             id: `aud-${Date.now()}`,
@@ -325,7 +471,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             action: 'CSV_IMPORT',
             entityType: 'IMPORT',
             entityId: `csv-${Date.now()}`,
-            summary: `Imported ${newProducts.length} new SKU(s) via CSV`,
+            summary: `Imported ${newProducts.length} new SKU(s) via CSV (${openingMovements.length} opening stock movement(s))`,
           },
           ...prev.auditLogs,
         ],
@@ -671,9 +817,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const resetDemoData = useCallback(() => {
+    if (!can('EDIT_SETTINGS')) {
+      return {
+        ok: false as const,
+        error: `Role "${activeUser.role}" does not have EDIT_SETTINGS permission to reset demo data.`,
+      };
+    }
     const fresh = createDemoState();
     setState(fresh);
-  }, []);
+    return { ok: true as const };
+  }, [activeUser.role, can]);
 
   const getOnOrderQty = useCallback(
     (productId: string) => getQuantityOnOrder(productId, state.purchaseOrders),

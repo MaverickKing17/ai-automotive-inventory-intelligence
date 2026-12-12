@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   ArrowLeftRight,
   ArrowUpDown,
@@ -68,6 +69,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<Product | null>(null);
 
   useEffect(() => {
     if (!presetFilter) return;
@@ -137,12 +139,28 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
     );
   };
 
-  const handleArchive = (p: Product) => {
-    const res = archiveProduct(p.id);
+  const handleArchiveClick = (p: Product) => {
+    if (p.status === 'Archived') {
+      const res = archiveProduct(p.id);
+      if (!res.ok) {
+        setFeedback(res.error);
+      } else {
+        setFeedback(`${p.sku} restored to Active.`);
+      }
+      return;
+    }
+    setArchiveTarget(p);
+  };
+
+  const confirmArchive = () => {
+    if (!archiveTarget) return;
+    const target = archiveTarget;
+    const res = archiveProduct(target.id);
+    setArchiveTarget(null);
     if (!res.ok) {
       setFeedback(res.error);
     } else {
-      setFeedback(`${p.sku} ${p.status === 'Archived' ? 'restored to Active' : 'archived'}.`);
+      setFeedback(`${target.sku} archived.`);
     }
   };
 
@@ -417,7 +435,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleArchive(p)}
+                              onClick={() => handleArchiveClick(p)}
                               disabled={!can('ARCHIVE_PRODUCT')}
                               title={p.status === 'Archived' ? 'Restore SKU' : 'Archive SKU'}
                               className="p-1.5 rounded border border-[#2A3344] text-slate-400 hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
@@ -587,6 +605,92 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
           </div>
         )}
       </div>
+
+      {archiveTarget && (() => {
+        const targetOnOrder = getOnOrderQty(archiveTarget.id);
+        const hasOpenCommitments = archiveTarget.reservedQuantity > 0 || targetOnOrder > 0;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div className="bg-[#12161E] border border-[#262E3D] rounded-lg w-full max-w-md p-6 space-y-4">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <h2 className="text-base font-display font-semibold text-slate-100">
+                    Archive Part · {archiveTarget.sku}
+                  </h2>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    Are you sure you want to archive <strong className="text-slate-100">{archiveTarget.sku}</strong> ({archiveTarget.name})? Archived SKUs are hidden from active ledger counts, replenishment, and new stock movements.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 bg-[#0D1117] border border-[#222936] rounded-md p-3 text-xs font-mono tabular-nums">
+                <div>
+                  <div className="text-[11px] font-sans text-slate-400">On Hand</div>
+                  <div className="text-slate-100 font-semibold mt-0.5">
+                    {archiveTarget.quantityOnHand}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-sans text-slate-400">Reserved</div>
+                  <div
+                    className={`font-semibold mt-0.5 ${
+                      archiveTarget.reservedQuantity > 0 ? 'text-amber-400' : 'text-slate-200'
+                    }`}
+                  >
+                    {archiveTarget.reservedQuantity}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-sans text-slate-400">On Order</div>
+                  <div
+                    className={`font-semibold mt-0.5 ${
+                      targetOnOrder > 0 ? 'text-amber-400' : 'text-cyan-300'
+                    }`}
+                  >
+                    {targetOnOrder}
+                  </div>
+                </div>
+              </div>
+
+              {hasOpenCommitments && (
+                <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-1">
+                  <div className="font-semibold text-amber-300">
+                    Warning: Active Stock Commitments Detected
+                  </div>
+                  {archiveTarget.reservedQuantity > 0 && (
+                    <p>
+                      {archiveTarget.reservedQuantity} unit(s) are currently reserved for repair work orders. Release or consume reserved units before archiving.
+                    </p>
+                  )}
+                  {targetOnOrder > 0 && (
+                    <p>
+                      {targetOnOrder} unit(s) are currently on order on open purchase orders.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-[#222936] flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setArchiveTarget(null)}
+                  className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648] hover:bg-[#1A202C]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmArchive}
+                  className="px-4 py-2 rounded-md text-xs font-semibold bg-amber-500 text-slate-950 hover:bg-amber-400"
+                >
+                  Confirm Archive
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -114,6 +114,9 @@ function parseCsvLine(line: string): string[] {
   return result;
 }
 
+export const CSV_TEMPLATE_HEADERS =
+  'SKU,Name,ManufacturerPartNumber,Brand,Category,CompatibleVehicles,UnitOfMeasure,QuantityOnHand,ReservedQuantity,MinStockThreshold,ReorderPoint,SafetyStockLevel,MaxStockLevel,PurchaseCostCAD,SellingPriceCAD,StorageLocation,Supplier';
+
 export interface ParsedCsvImport {
   products: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[];
   errors: string[];
@@ -126,29 +129,42 @@ export function parseProductsCsv(
   suppliers: Supplier[],
   isDemoData: boolean
 ): ParsedCsvImport {
-  const lines = csvText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const rawLines = csvText.split(/\r?\n/);
+  const indexedLines = rawLines
+    .map((line, idx) => ({ text: line.trim(), rowNumber: idx + 1 }))
+    .filter((item) => item.text.length > 0);
 
-  if (lines.length < 2) {
-    return { products: [], errors: ['CSV must include a header row and at least one product row.'] };
+  if (indexedLines.length === 0) {
+    return { products: [], errors: [] };
   }
 
-  const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  if (indexedLines.length < 2) {
+    return {
+      products: [],
+      errors: ['Row 1: CSV must include a header row and at least one product data row.'],
+    };
+  }
+
+  const headers = parseCsvLine(indexedLines[0].text).map((h) =>
+    h.toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
   const idx = (key: string) => headers.indexOf(key);
 
   const skuIdx = idx('sku');
   const nameIdx = idx('name');
   if (skuIdx === -1 || nameIdx === -1) {
-    return { products: [], errors: ['CSV header must contain at least "SKU" and "Name" columns.'] };
+    return {
+      products: [],
+      errors: ['Row 1: CSV header must contain at least "SKU" and "Name" columns.'],
+    };
   }
 
   const products: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[] = [];
   const errors: string[] = [];
 
-  for (let r = 1; r < lines.length; r++) {
-    const cols = parseCsvLine(lines[r]);
+  for (let r = 1; r < indexedLines.length; r++) {
+    const { text, rowNumber } = indexedLines[r];
+    const cols = parseCsvLine(text);
     const get = (key: string) => {
       const i = idx(key);
       return i >= 0 && i < cols.length ? cols[i] : '';
@@ -157,7 +173,63 @@ export function parseProductsCsv(
     const sku = get('sku');
     const name = get('name');
     if (!sku || !name) {
-      errors.push(`Row ${r + 1}: Missing SKU or Name.`);
+      const missing = !sku && !name ? 'SKU and Name' : !sku ? 'SKU' : 'Name';
+      errors.push(`Row ${rowNumber}: Missing required ${missing}.`);
+      continue;
+    }
+
+    const rowErrors: string[] = [];
+    const parseNonNegative = (key: string, label: string, defaultWhenBlank: number): number => {
+      const i = idx(key);
+      if (i === -1) return defaultWhenBlank;
+      const raw = (i < cols.length ? cols[i] : '').trim();
+      if (raw === '') return defaultWhenBlank;
+      const parsedVal = Number(raw);
+      if (!Number.isFinite(parsedVal) || Number.isNaN(parsedVal)) {
+        rowErrors.push(`Row ${rowNumber} (${sku.toUpperCase()}): ${label} ("${raw}") is not a valid number.`);
+        return NaN;
+      }
+      if (parsedVal < 0) {
+        rowErrors.push(`Row ${rowNumber} (${sku.toUpperCase()}): ${label} (${parsedVal}) cannot be negative.`);
+        return NaN;
+      }
+      return parsedVal;
+    };
+
+    const quantityOnHand = parseNonNegative('quantityonhand', 'QuantityOnHand', 0);
+    const reservedQuantity = parseNonNegative('reservedquantity', 'ReservedQuantity', 0);
+    const minStockThreshold = parseNonNegative('minstockthreshold', 'MinStockThreshold', 4);
+    const reorderPoint = parseNonNegative('reorderpoint', 'ReorderPoint', 8);
+    const safetyStockLevel = parseNonNegative('safetystocklevel', 'SafetyStockLevel', 4);
+    const maxStockLevel = parseNonNegative('maxstocklevel', 'MaxStockLevel', 24);
+    const purchaseCostCad = parseNonNegative('purchasecostcad', 'PurchaseCostCAD', 0);
+    const sellingPriceCad = parseNonNegative('sellingpricecad', 'SellingPriceCAD', 0);
+
+    if (rowErrors.length === 0) {
+      if (reservedQuantity > quantityOnHand) {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): ReservedQuantity (${reservedQuantity}) cannot exceed QuantityOnHand (${quantityOnHand}).`
+        );
+      }
+      if (minStockThreshold > reorderPoint) {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): MinStockThreshold (${minStockThreshold}) must be <= ReorderPoint (${reorderPoint}).`
+        );
+      }
+      if (reorderPoint > maxStockLevel) {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): ReorderPoint (${reorderPoint}) must be <= MaxStockLevel (${maxStockLevel}).`
+        );
+      }
+      if (safetyStockLevel > maxStockLevel) {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): SafetyStockLevel (${safetyStockLevel}) must be <= MaxStockLevel (${maxStockLevel}).`
+        );
+      }
+    }
+
+    if (rowErrors.length > 0) {
+      errors.push(...rowErrors);
       continue;
     }
 
@@ -169,14 +241,9 @@ export function parseProductsCsv(
     const rawUnit = get('unitofmeasure') as UnitOfMeasure;
     const unitOfMeasure: UnitOfMeasure = VALID_UNITS.includes(rawUnit) ? rawUnit : 'Each';
 
-    const num = (key: string, fallback: number) => {
-      const v = Number(get(key));
-      return Number.isFinite(v) && v >= 0 ? v : fallback;
-    };
-
     const supplierName = get('supplier').toLowerCase();
     const matchedSupplier =
-      suppliers.find((s) => s.name.toLowerCase().includes(supplierName) && supplierName) ??
+      suppliers.find((s) => supplierName && s.name.toLowerCase().includes(supplierName)) ??
       suppliers[0];
 
     products.push({
@@ -190,15 +257,15 @@ export function parseProductsCsv(
       description: get('description') || `${name} imported via CSV.`,
       compatibleVehicles: get('compatiblevehicles') || 'Multi-vehicle fitment',
       unitOfMeasure,
-      quantityOnHand: num('quantityonhand', 0),
-      reservedQuantity: num('reservedquantity', 0),
-      minStockThreshold: num('minstockthreshold', 4),
-      reorderPoint: num('reorderpoint', 8),
-      safetyStockLevel: num('safetystocklevel', 4),
-      maxStockLevel: num('maxstocklevel', 24),
+      quantityOnHand,
+      reservedQuantity,
+      minStockThreshold,
+      reorderPoint,
+      safetyStockLevel,
+      maxStockLevel,
       supplierId: matchedSupplier?.id ?? '',
-      purchaseCostCad: num('purchasecostcad', 0),
-      sellingPriceCad: num('sellingpricecad', 0),
+      purchaseCostCad,
+      sellingPriceCad,
       storageLocation: get('storagelocation') || 'Receiving Staging',
       status: get('status') === 'Archived' ? 'Archived' : 'Active',
       isDemoData,
