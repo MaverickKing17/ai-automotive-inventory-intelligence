@@ -80,7 +80,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
     sections: [
       {
         heading: 'How Turnover Is Calculated',
-        body: 'Annualized Inventory Turnover equals annualized Cost of Goods Consumed (repair job part consumption and write-offs at purchase cost) divided by current Inventory Valuation at cost in CAD.',
+        body: 'Period Inventory Turnover equals Repair Consumption COGS (repair job part consumption only at purchase cost, excluding damaged write-offs/shrinkage) divided by Average Inventory Valuation at cost in CAD for the selected window, with an annualized extrapolation shown alongside.',
       },
       {
         heading: 'Balancing Velocity and Bay Fill Rate',
@@ -158,7 +158,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
       },
       {
         heading: 'AI Query Handling',
-        body: 'When the optional Natural-Language Inventory Assistant is enabled by an operator, only structured inventory summary snapshots relevant to answering the operator query are transmitted to the server-side AI endpoint.',
+        body: 'When an operator explicitly confirms and submits a query to the optional Natural-Language Inventory Assistant, the application transmits the shop name, province, summary metrics, and every active product in the visible catalogue—including SKU, quantities (on hand, reserved, available, on order), thresholds (min, reorder point, max), unit purchase cost (CAD), stock value (CAD), and 90-day consumption/forecast metrics—to the server-side Gemini AI endpoint. The local Deterministic Ledger Query mode never transmits data externally.',
       },
     ],
   },

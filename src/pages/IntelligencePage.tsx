@@ -51,6 +51,13 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
     text: string;
   } | null>(null);
   const [assistantError, setAssistantError] = useState<string | null>(null);
+  const [aiConfirmedInSession, setAiConfirmedInSession] = useState(false);
+  const [pendingAiQuestion, setPendingAiQuestion] = useState<string | null>(null);
+
+  const activeCatalogueCount = useMemo(
+    () => visibleProducts.filter((p) => p.status !== 'Archived').length,
+    [visibleProducts]
+  );
 
   useEffect(() => {
     fetch('/api/health')
@@ -243,13 +250,8 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
     });
   };
 
-  const handleAskAssistant = async (e?: React.FormEvent, customQuestion?: string) => {
-    if (e) e.preventDefault();
-    const q = (customQuestion ?? question).trim();
-    if (!q) return;
-    setQuestion(q);
+  const executeAiRequest = async (q: string) => {
     setAssistantError(null);
-
     if (!aiHealth.aiConfigured) {
       setAssistantError(
         'Live Gemini AI service is not configured (GEMINI_API_KEY is missing in environment secrets). You can run a Deterministic Ledger Query below without fabricating AI output.'
@@ -283,6 +285,29 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleAskAssistant = async (e?: React.FormEvent, customQuestion?: string) => {
+    if (e) e.preventDefault();
+    const q = (customQuestion ?? question).trim();
+    if (!q) return;
+    setQuestion(q);
+    setAssistantError(null);
+
+    if (!aiConfirmedInSession) {
+      setPendingAiQuestion(q);
+      return;
+    }
+
+    await executeAiRequest(q);
+  };
+
+  const confirmAndSendAi = async () => {
+    const q = (pendingAiQuestion ?? question).trim();
+    if (!q) return;
+    setAiConfirmedInSession(true);
+    setPendingAiQuestion(null);
+    await executeAiRequest(q);
   };
 
   const severityStyle = (sev: 'critical' | 'warning' | 'info') => {
@@ -348,6 +373,10 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
           </button>
         </form>
 
+        <div className="px-3.5 py-2.5 rounded-md bg-[#0B0E13] border border-[#222936] text-[11px] text-slate-400 leading-relaxed">
+          <strong className="text-slate-200">AI Payload Notice:</strong> Using <strong className="text-cyan-300">Ask AI Analyst</strong> transmits your shop name ({state.settings.shopName}), province ({state.settings.province}), summary metrics, and every active product in your visible catalogue ({activeCatalogueCount} SKU(s))—including quantities (on hand, reserved, available, on order), reorder/min/max thresholds, purchase costs (CAD), and stock values (CAD)—to the server-side Gemini AI service. First AI query per session requires explicit confirmation. <strong className="text-slate-200">Deterministic Ledger Query</strong> runs locally with zero external data transmission and requires no confirmation.
+        </div>
+
         <div className="flex flex-wrap gap-2">
           {EXAMPLE_QUESTIONS.map((q) => (
             <button
@@ -367,6 +396,48 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             </button>
           ))}
         </div>
+
+        {pendingAiQuestion && (
+          <div
+            role="alertdialog"
+            aria-label="Confirm AI data transmission"
+            className="p-4 rounded-md bg-amber-500/10 border border-amber-500/40 text-xs text-amber-100 space-y-3"
+          >
+            <div className="font-semibold text-amber-300">
+              Confirm External AI Data Transmission (First Query in Session)
+            </div>
+            <p className="text-slate-200 leading-relaxed">
+              Sending <span className="font-mono text-cyan-300">"{pendingAiQuestion}"</span> to the server-side Gemini AI service will transmit: shop name ({state.settings.shopName}), province ({state.settings.province}), summary metrics (total inventory value, active SKU count, total units, low/out-of-stock counts, slow-moving value), and every active product ({activeCatalogueCount} SKU(s)) with quantities, thresholds, unit purchase cost (CAD), and stock value (CAD).
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void confirmAndSendAi()}
+                className="px-3.5 py-1.5 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400"
+              >
+                Confirm &amp; Send to AI
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const q = pendingAiQuestion;
+                  setPendingAiQuestion(null);
+                  runDeterministicQuery(q);
+                }}
+                className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] bg-[#161B25] text-slate-200 hover:border-cyan-500/50"
+              >
+                Run Deterministic Query Instead
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingAiQuestion(null)}
+                className="px-3 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-200"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
 
         {assistantError && (
           <div className="p-3.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 space-y-2">

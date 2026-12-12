@@ -40,7 +40,7 @@ BayLedger is a physical automotive parts inventory intelligence platform built f
 
 ### 6. Canadian Business & Multi-Location Support
 - **Currency**: Canadian Dollar (`CAD`) valuation at cost and retail.
-- **Provincial Taxes**: Configurable presets for all Canadian provinces and territories (ON HST 13%, BC GST+PST 12%, AB GST 5%, QC GST+QST 14.975%, Atlantic HST 15%, etc.), applied dynamically to purchase orders and reports.
+- **Provincial Taxes**: Configurable presets for all Canadian provinces and territories (ON HST 13%, BC GST+PST 12%, AB GST 5%, QC GST+QST 14.975%, NS HST 14%, NB/NL/PE HST 15%, etc.), applied dynamically to purchase orders and reports.
 - **Units & Formatting**: Switch between Metric (`Litre`, `mm`) and Imperial (`Quart`, `in`) display equivalents, Canadian postal code validation, configurable Canadian timezones, and ISO/Canadian date formatting.
 - **Role-Based Access Control (RBAC)**: Enforces permissions across `Owner`, `Service Manager`, `Parts Manager`, and `Inventory Clerk` roles.
 

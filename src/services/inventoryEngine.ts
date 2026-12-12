@@ -925,6 +925,7 @@ export interface DashboardMetrics {
   turnoverStatus: 'Computed' | 'Preliminary' | 'Unavailable';
   turnoverMethodologyNote: string;
   cogsInRangeCad: number;
+  shrinkageInRangeCad: number;
   purchasingInRangeCad: number;
   categoryValuation: { category: PartCategory; valueCad: number; units: number }[];
   dailyMovementSeries: { date: string; consumedValueCad: number; purchasedValueCad: number }[];
@@ -1004,22 +1005,35 @@ export function computeDashboardMetrics(
 
   const now = Date.now();
   const rangeCutoff = now - dateRangeDays * MS_PER_DAY;
-  const filteredMovements = movements.filter(
-    (m) => activeIds.has(m.productId) && new Date(m.occurredAt).getTime() >= rangeCutoff
-  );
+  const filteredMovements = movements.filter((m) => {
+    if (!activeIds.has(m.productId)) return false;
+    const t = new Date(m.occurredAt).getTime();
+    return Number.isFinite(t) && t >= rangeCutoff && t <= now;
+  });
 
   const consumptionMovementsInRange = filteredMovements.filter(
-    (m) => m.type === 'REPAIR_CONSUMED' || m.type === 'DAMAGED_WRITEOFF'
+    (m) => m.type === 'REPAIR_CONSUMED'
   );
 
-  const cogsInRangeCad = consumptionMovementsInRange.reduce(
+  const rawCogsInRangeCad = consumptionMovementsInRange.reduce(
     (sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad,
     0
   );
+  const cogsInRangeCad = Math.round(rawCogsInRangeCad * 100) / 100;
 
-  const purchasingInRangeCad = filteredMovements
-    .filter((m) => m.type === 'PURCHASE_RECEIVED')
-    .reduce((sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad, 0);
+  const shrinkageInRangeCad =
+    Math.round(
+      filteredMovements
+        .filter((m) => m.type === 'DAMAGED_WRITEOFF')
+        .reduce((sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad, 0) * 100
+    ) / 100;
+
+  const purchasingInRangeCad =
+    Math.round(
+      filteredMovements
+        .filter((m) => m.type === 'PURCHASE_RECEIVED')
+        .reduce((sum, m) => sum + Math.abs(m.quantityDelta) * m.unitCostCad, 0) * 100
+    ) / 100;
 
   // Reconstruct period beginning inventory value from recorded stock movements in the date range
   const netValueDeltaInRange = filteredMovements.reduce(
@@ -1039,7 +1053,7 @@ export function computeDashboardMetrics(
 
   if (averageInventoryValueCad <= 0 || consumptionMovementsInRange.length === 0 || cogsInRangeCad <= 0) {
     turnoverStatus = 'Unavailable';
-    turnoverMethodologyNote = `Insufficient consumption records in the ${dateRangeDays}-day window to compute Cost of Goods Consumed ÷ Average Inventory Value.`;
+    turnoverMethodologyNote = `Insufficient repair consumption records in the ${dateRangeDays}-day window to compute Repair COGS ÷ Average Inventory Value (write-offs excluded).`;
   } else {
     periodTurnoverRatio = Math.round((cogsInRangeCad / averageInventoryValueCad) * 100) / 100;
     const annualizedCogs = (cogsInRangeCad / Math.max(1, dateRangeDays)) * 365;
@@ -1047,41 +1061,56 @@ export function computeDashboardMetrics(
 
     if (dateRangeDays < 30 || consumptionMovementsInRange.length < 3) {
       turnoverStatus = 'Preliminary';
-      turnoverMethodologyNote = `Preliminary (${consumptionMovementsInRange.length} event(s) over ${dateRangeDays}d): Period COGS ($${cogsInRangeCad.toFixed(
+      turnoverMethodologyNote = `Preliminary (${consumptionMovementsInRange.length} repair event(s) over ${dateRangeDays}d): Repair COGS ($${cogsInRangeCad.toFixed(
         2
-      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× period (${annualizedTurnover}× annualized).`;
+      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× in ${dateRangeDays}d (${annualizedTurnover}× annualized extrapolation).`;
     } else {
       turnoverStatus = 'Computed';
-      turnoverMethodologyNote = `${dateRangeDays}d COGS ($${cogsInRangeCad.toFixed(
+      turnoverMethodologyNote = `${dateRangeDays}d Repair COGS ($${cogsInRangeCad.toFixed(
         2
-      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× period (${annualizedTurnover}× annualized).`;
+      )}) ÷ Avg Inventory ($${averageInventoryValueCad.toFixed(2)}) = ${periodTurnoverRatio}× in ${dateRangeDays}d (${annualizedTurnover}× annualized extrapolation).`;
     }
   }
 
-  // Build bucketed trend series (6 periods across dateRangeDays)
+  // Build exact non-overlapping bucketed trend series (6 periods across [rangeCutoff, now])
   const buckets = 6;
   const bucketMs = (dateRangeDays * MS_PER_DAY) / buckets;
+  const bucketConsumedRaw = new Array<number>(buckets).fill(0);
+  const bucketPurchasedRaw = new Array<number>(buckets).fill(0);
+
+  for (const m of filteredMovements) {
+    const t = new Date(m.occurredAt).getTime();
+    const idx = Math.min(buckets - 1, Math.max(0, Math.floor((t - rangeCutoff) / bucketMs)));
+    if (m.type === 'REPAIR_CONSUMED') {
+      bucketConsumedRaw[idx] += Math.abs(m.quantityDelta) * m.unitCostCad;
+    } else if (m.type === 'PURCHASE_RECEIVED') {
+      bucketPurchasedRaw[idx] += Math.abs(m.quantityDelta) * m.unitCostCad;
+    }
+  }
+
   const dailyMovementSeries: DashboardMetrics['dailyMovementSeries'] = [];
   for (let i = 0; i < buckets; i++) {
-    const start = rangeCutoff + i * bucketMs;
-    const end = start + bucketMs;
+    const end = rangeCutoff + (i + 1) * bucketMs;
     const label = new Date(end).toISOString().slice(5, 10);
-    const inBucket = filteredMovements.filter((m) => {
-      const t = new Date(m.occurredAt).getTime();
-      return t >= start && t <= end;
-    });
-    const consumedValueCad = inBucket
-      .filter((m) => m.type === 'REPAIR_CONSUMED')
-      .reduce((s, m) => s + Math.abs(m.quantityDelta) * m.unitCostCad, 0);
-    const purchasedValueCad = inBucket
-      .filter((m) => m.type === 'PURCHASE_RECEIVED')
-      .reduce((s, m) => s + Math.abs(m.quantityDelta) * m.unitCostCad, 0);
-
     dailyMovementSeries.push({
       date: label,
-      consumedValueCad: Math.round(consumedValueCad),
-      purchasedValueCad: Math.round(purchasedValueCad),
+      consumedValueCad: Math.round(bucketConsumedRaw[i] * 100) / 100,
+      purchasedValueCad: Math.round(bucketPurchasedRaw[i] * 100) / 100,
     });
+  }
+
+  // Reconcile any cent rounding residual so sum(buckets) === cogsInRangeCad
+  const consumedBucketSum =
+    Math.round(dailyMovementSeries.reduce((s, b) => s + b.consumedValueCad, 0) * 100) / 100;
+  const residualCents = Math.round((cogsInRangeCad - consumedBucketSum) * 100);
+  if (residualCents !== 0) {
+    for (let i = buckets - 1; i >= 0; i--) {
+      if (dailyMovementSeries[i].consumedValueCad > 0) {
+        dailyMovementSeries[i].consumedValueCad =
+          Math.round((dailyMovementSeries[i].consumedValueCad + residualCents / 100) * 100) / 100;
+        break;
+      }
+    }
   }
 
   const categoryValuation = Array.from(catMap.entries())
@@ -1107,6 +1136,7 @@ export function computeDashboardMetrics(
     turnoverStatus,
     turnoverMethodologyNote,
     cogsInRangeCad,
+    shrinkageInRangeCad,
     purchasingInRangeCad,
     categoryValuation,
     dailyMovementSeries,

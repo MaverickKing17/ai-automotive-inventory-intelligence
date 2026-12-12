@@ -57,12 +57,12 @@ export const PROVINCIAL_TAX_PRESETS: Record<CanadianProvince, TaxConfig> = {
   },
   NS: {
     province: 'NS',
-    label: 'Nova Scotia HST (15%)',
+    label: 'Nova Scotia HST (14%)',
     gstRate: 0,
     pstRate: 0,
-    hstRate: 0.15,
+    hstRate: 0.14,
     qstRate: 0,
-    totalRate: 0.15,
+    totalRate: 0.14,
   },
   NB: {
     province: 'NB',

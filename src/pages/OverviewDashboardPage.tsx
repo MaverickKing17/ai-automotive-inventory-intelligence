@@ -116,10 +116,15 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
     return new Map(recs.map((r) => [r.productId, r]));
   }, [categoryFilteredProducts, state.movements, state.suppliers, state.purchaseOrders]);
 
+  const isCatFiltered = categoryFilter !== 'ALL';
+  const catScopeSuffix = isCatFiltered ? ` — ${categoryFilter} only` : '';
+
   const recentMovements = useMemo(
     () =>
       state.movements
         .filter((m) => visibleProductIds.has(m.productId))
+        .slice()
+        .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime())
         .slice(0, 7),
     [state.movements, visibleProductIds]
   );
@@ -199,20 +204,26 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Total Inventory Value</span>
+            <span>
+              {isCatFiltered ? `Inventory Value — ${categoryFilter} only` : 'Total Inventory Value'}{' '}
+              <span className="text-[10px] text-slate-500">(Point-in-time)</span>
+            </span>
             <DollarSign className="w-4 h-4 text-cyan-400" />
           </div>
           <div className="mt-2 text-2xl font-mono font-semibold tabular-nums text-slate-100">
             {formatCad(metrics.totalInventoryValueCad)}
           </div>
           <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-            Retail Est. {formatCad(metrics.totalRetailValueCad)} · Avg {formatCad(metrics.averageInventoryValueCad)}
+            Point-in-time · Retail Est. {formatCad(metrics.totalRetailValueCad)} · Avg {formatCad(metrics.averageInventoryValueCad)}
           </div>
         </div>
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Active SKUs & Physical Units</span>
+            <span>
+              Active SKUs & Physical Units{catScopeSuffix}{' '}
+              <span className="text-[10px] text-slate-500">(Point-in-time)</span>
+            </span>
             <Boxes className="w-4 h-4 text-cyan-400" />
           </div>
           <div className="mt-2 text-2xl font-mono font-semibold tabular-nums text-slate-100">
@@ -220,7 +231,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             <span className="text-sm font-normal text-slate-400">SKUs</span>
           </div>
           <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-            {metrics.totalUnitsOnHand.toLocaleString('en-CA')} on hand ·{' '}
+            Point-in-time · {metrics.totalUnitsOnHand.toLocaleString('en-CA')} on hand ·{' '}
             <span className="text-amber-300">{metrics.totalReservedUnits}</span> res ·{' '}
             <span className="text-cyan-400">{metrics.totalAvailableUnits}</span> avail
           </div>
@@ -228,7 +239,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Stockout & Low-Stock Alerts</span>
+            <span>
+              Stockout & Low-Stock Alerts{catScopeSuffix}{' '}
+              <span className="text-[10px] text-slate-500">(Point-in-time)</span>
+            </span>
             <AlertTriangle className="w-4 h-4 text-amber-400" />
           </div>
           <div className="mt-2 flex items-baseline gap-3 font-mono tabular-nums">
@@ -264,12 +278,14 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Inventory Turnover ({dateRangeDays}d Basis)</span>
+            <span>Inventory Turnover ({dateRangeDays}d Window){catScopeSuffix}</span>
             <RefreshCw className="w-4 h-4 text-cyan-400" />
           </div>
           <div className="mt-2 flex items-baseline gap-2.5 font-mono tabular-nums">
             <span className="text-2xl font-semibold text-slate-100">
-              {metrics.annualizedTurnover !== null ? `${metrics.annualizedTurnover}×` : 'Unavailable'}
+              {metrics.periodTurnoverRatio !== null
+                ? `${metrics.periodTurnoverRatio}× in ${dateRangeDays} days`
+                : 'Unavailable'}
             </span>
             <span
               className={`text-[11px] font-medium ${
@@ -287,27 +303,39 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums"
             title={metrics.turnoverMethodologyNote}
           >
-            {metrics.periodTurnoverRatio !== null
-              ? `Period: ${metrics.periodTurnoverRatio}× (COGS ÷ Avg Inv) · Slow (90d+ no usage): ${formatCad(
+            {metrics.annualizedTurnover !== null
+              ? `${metrics.annualizedTurnover}× annualized extrapolation · Slow (point-in-time 90d+): ${formatCad(
                   metrics.slowMovingValueCad
                 )}`
-              : `Slow-moving (90d+ no usage): ${formatCad(metrics.slowMovingValueCad)}`}
+              : `Slow (point-in-time 90d+ no usage): ${formatCad(metrics.slowMovingValueCad)}`}
           </div>
         </div>
       </div>
 
       {/* Secondary Operational Metrics Row */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 flex items-center justify-between">
+        <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 grid grid-cols-3 gap-3 items-center">
           <div>
-            <div className="text-xs text-slate-400">COGS Consumed ({dateRangeDays}d)</div>
-            <div className="text-lg font-mono font-semibold tabular-nums text-slate-100 mt-1">
+            <div className="text-xs text-slate-400">
+              Repair COGS ({dateRangeDays}d){catScopeSuffix}
+            </div>
+            <div className="text-base font-mono font-semibold tabular-nums text-slate-100 mt-1">
               {formatCad(metrics.cogsInRangeCad)}
             </div>
           </div>
+          <div>
+            <div className="text-xs text-slate-400">
+              Shrinkage / write-offs ({dateRangeDays}d){catScopeSuffix}
+            </div>
+            <div className="text-base font-mono font-semibold tabular-nums text-rose-300 mt-1">
+              {formatCad(metrics.shrinkageInRangeCad)}
+            </div>
+          </div>
           <div className="text-right">
-            <div className="text-xs text-slate-400">Received ({dateRangeDays}d)</div>
-            <div className="text-lg font-mono font-semibold tabular-nums text-amber-300 mt-1">
+            <div className="text-xs text-slate-400">
+              Received ({dateRangeDays}d){catScopeSuffix}
+            </div>
+            <div className="text-base font-mono font-semibold tabular-nums text-amber-300 mt-1">
               {formatCad(metrics.purchasingInRangeCad)}
             </div>
           </div>
@@ -316,7 +344,8 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4 lg:col-span-2 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-slate-200">
-              Inventory Health Distribution <span className="text-slate-500 font-normal">(click to filter ledger)</span>
+              Inventory Health Distribution{catScopeSuffix}{' '}
+              <span className="text-slate-500 font-normal">(Point-in-time · click to filter ledger)</span>
             </span>
             <div className="flex flex-wrap gap-4 font-mono text-[11px]">
               <button
@@ -390,10 +419,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         <div className="px-5 py-3.5 border-b border-[#222936] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-display font-semibold text-slate-100">
-              Interactive Inventory Alerts ({filteredAlerts.length})
+              Interactive Inventory Alerts ({filteredAlerts.length}){catScopeSuffix}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Select any out-of-stock, low-stock, or excess-stock alert to open its filtered ledger record and transaction history.
+              Point-in-time alert snapshot. Select any alert to open its filtered ledger record and transaction history.
             </p>
           </div>
 
@@ -569,10 +598,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
           <div className="flex items-center justify-between mb-3">
             <div>
               <h2 className="text-sm font-display font-semibold text-slate-100">
-                Consumption vs. Purchasing Trends ({dateRangeDays} Days)
+                Consumption vs. Purchasing Trends ({dateRangeDays} Days){catScopeSuffix}
               </h2>
               <p className="text-xs text-slate-400">
-                CAD value of repair job part consumption compared against supplier stock receipts.
+                CAD value of repair job part consumption (COGS) compared against supplier stock receipts.
               </p>
             </div>
           </div>
@@ -582,10 +611,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         <div className="lg:col-span-5 bg-[#12161E] border border-[#222936] rounded-lg p-5">
           <div className="mb-3">
             <h2 className="text-sm font-display font-semibold text-slate-100">
-              Capital Allocation by Part Category
+              Capital Allocation by Part Category{catScopeSuffix}
             </h2>
             <p className="text-xs text-slate-400">
-              Physical on-hand valuation at recorded purchase cost (CAD).
+              Point-in-time physical on-hand valuation at recorded purchase cost (CAD).
             </p>
           </div>
           <CategoryValuationChart items={metrics.categoryValuation} />
@@ -597,7 +626,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         <div className="lg:col-span-8 bg-[#12161E] border border-[#222936] rounded-lg overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#222936] flex items-center justify-between">
             <h2 className="text-sm font-display font-semibold text-slate-100">
-              Recent Stock Movements
+              Recent Stock Movements{catScopeSuffix}
             </h2>
             <button
               type="button"
@@ -696,7 +725,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
               <div>
                 <div className="font-medium text-slate-100">Inspect Slow-Moving & Alerts</div>
                 <div className="text-slate-400 mt-0.5">
-                  {formatCad(metrics.slowMovingValueCad)} dormant 90+ days without consumption
+                  {formatCad(metrics.slowMovingValueCad)} dormant 90+ days without consumption (point-in-time{catScopeSuffix})
                 </div>
               </div>
               <PackageX className="w-4 h-4 text-amber-400 shrink-0" />

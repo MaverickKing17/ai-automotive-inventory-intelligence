@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { Download } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
-import { formatCad } from '../data/canadianConfig';
+import { formatCad, formatDateCA } from '../data/canadianConfig';
 import { downloadTextFile, exportProductsToCsv } from '../services/csvUtils';
 import {
   computeDashboardMetrics,
@@ -47,17 +47,72 @@ export const ReportsPage: React.FC = () => {
       });
   }, [forecasts, visibleProducts]);
 
+  const activeLocationLabel = useMemo(() => {
+    if (state.activeLocationId === 'ALL') return 'All Locations';
+    const loc = state.locations.find((l) => l.id === state.activeLocationId);
+    return loc ? `${loc.name} (${loc.code})` : state.activeLocationId;
+  }, [state.activeLocationId, state.locations]);
+
   const poTaxSummary = useMemo(() => {
-    let preTax = 0;
-    let taxPaid = 0;
+    let openPreTax = 0;
+    let openTax = 0;
+    let gstTax = 0;
+    let pstTax = 0;
+    let hstTax = 0;
+    let qstTax = 0;
+    let openCount = 0;
+    let draftPreTax = 0;
+    let draftCount = 0;
+    let receivedPreTax = 0;
+    let receivedCount = 0;
+
+    const cfg = state.settings.taxConfig;
+
     for (const po of state.purchaseOrders) {
+      if (state.activeLocationId !== 'ALL' && po.locationId !== state.activeLocationId) {
+        continue;
+      }
       if (po.status === 'Cancelled') continue;
-      const sub = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
-      preTax += sub;
-      taxPaid += sub * po.taxRate;
+
+      if (po.status === 'Ordered' || po.status === 'Partially Received') {
+        const remainingSub = po.lines.reduce(
+          (s, l) => s + Math.max(0, l.orderedQty - l.receivedQty) * l.unitCostCad,
+          0
+        );
+        openPreTax += remainingSub;
+        openTax += remainingSub * po.taxRate;
+        const scale = cfg.totalRate > 0 ? po.taxRate / cfg.totalRate : 0;
+        gstTax += remainingSub * cfg.gstRate * scale;
+        pstTax += remainingSub * cfg.pstRate * scale;
+        hstTax += remainingSub * cfg.hstRate * scale;
+        qstTax += remainingSub * cfg.qstRate * scale;
+        openCount++;
+      } else if (po.status === 'Draft' || po.status === 'Approved') {
+        const sub = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
+        draftPreTax += sub;
+        draftCount++;
+      } else if (po.status === 'Received') {
+        const sub = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
+        receivedPreTax += sub;
+        receivedCount++;
+      }
     }
-    return { preTax, taxPaid, grandTotal: preTax + taxPaid };
-  }, [state.purchaseOrders]);
+
+    return {
+      openPreTax,
+      openTax,
+      openGrandTotal: openPreTax + openTax,
+      gstTax,
+      pstTax,
+      hstTax,
+      qstTax,
+      openCount,
+      draftPreTax,
+      draftCount,
+      receivedPreTax,
+      receivedCount,
+    };
+  }, [state.purchaseOrders, state.activeLocationId, state.settings.taxConfig]);
 
   const exportValuationReport = () => {
     const csv = exportProductsToCsv(
@@ -78,7 +133,8 @@ export const ReportsPage: React.FC = () => {
             Inventory & Purchasing Reports
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Audit-ready Canadian CAD valuation, category turnover, dormant stock exposure, and provincial tax summaries.
+            Canadian CAD valuation, category turnover, dormant stock exposure, and provincial tax summaries for{' '}
+            {activeLocationLabel}.
           </p>
         </div>
 
@@ -95,7 +151,9 @@ export const ReportsPage: React.FC = () => {
       {/* Financial & Tax Summary */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
-          <div className="text-xs text-slate-400">Inventory Valuation at Cost</div>
+          <div className="text-xs text-slate-400">
+            Inventory Valuation at Cost (Point-in-time · {activeLocationLabel})
+          </div>
           <div className="text-2xl font-mono font-semibold tabular-nums text-slate-100">
             {formatCad(metrics90.totalInventoryValueCad)}
           </div>
@@ -106,7 +164,7 @@ export const ReportsPage: React.FC = () => {
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>90-Day Repair Parts COGS & Turnover</span>
+            <span>90-Day Repair Parts COGS &amp; Turnover</span>
             <span
               className={`font-mono text-[11px] font-semibold ${
                 metrics90.turnoverStatus === 'Computed'
@@ -123,20 +181,39 @@ export const ReportsPage: React.FC = () => {
             {formatCad(metrics90.cogsInRangeCad)}
           </div>
           <div className="text-xs text-slate-400 font-mono">
-            Period Turn: {metrics90.periodTurnoverRatio ?? 'Unavailable'}× · Annualized:{' '}
-            {metrics90.annualizedTurnover !== null ? `${metrics90.annualizedTurnover}×` : 'Unavailable'}
+            {metrics90.periodTurnoverRatio !== null
+              ? `${metrics90.periodTurnoverRatio}× in 90 days`
+              : 'Unavailable'}{' '}
+            ·{' '}
+            {metrics90.annualizedTurnover !== null
+              ? `${metrics90.annualizedTurnover}× annualized extrapolation`
+              : 'Annualized extrapolation unavailable'}
+          </div>
+          <div className="text-[11px] text-rose-300/90 font-mono">
+            Shrinkage / write-offs (90d, excluded from COGS): {formatCad(metrics90.shrinkageInRangeCad)}
           </div>
         </div>
 
-        <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
+        <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1.5">
           <div className="text-xs text-slate-400">
             Active PO Commitments ({state.settings.taxConfig.label})
           </div>
           <div className="text-2xl font-mono font-semibold tabular-nums text-amber-300">
-            {formatCad(poTaxSummary.grandTotal)}
+            {formatCad(poTaxSummary.openGrandTotal)}
           </div>
-          <div className="text-xs text-slate-400 font-mono">
-            Pre-tax {formatCad(poTaxSummary.preTax)} · Tax {formatCad(poTaxSummary.taxPaid)}
+          <div className="text-[11px] text-slate-400 font-mono">
+            Pre-tax {formatCad(poTaxSummary.openPreTax)} · Tax on ordered value (not tax paid):{' '}
+            {formatCad(poTaxSummary.openTax)}
+          </div>
+          <div className="text-[11px] text-slate-400 font-mono">
+            Split: GST {formatCad(poTaxSummary.gstTax)} · HST {formatCad(poTaxSummary.hstTax)} · PST/RST{' '}
+            {formatCad(poTaxSummary.pstTax)} · QST {formatCad(poTaxSummary.qstTax)}
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono">
+            Period: Open POs as of {formatDateCA(new Date().toISOString(), state.settings.dateFormat, state.settings.timezone)} ({poTaxSummary.openCount} Ordered/Partial · {activeLocationLabel})
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono">
+            Excluded from commitments: Draft/Approved {formatCad(poTaxSummary.draftPreTax)} ({poTaxSummary.draftCount}) · Received {formatCad(poTaxSummary.receivedPreTax)} ({poTaxSummary.receivedCount})
           </div>
         </div>
       </div>
@@ -149,7 +226,7 @@ export const ReportsPage: React.FC = () => {
               Inventory Turnover Calculation & Period Documentation
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Formula: Cost of Goods Consumed (Repair Consumption + Write-Offs) ÷ Average Inventory Value for the corresponding 90-day period.
+              Formula: Repair Parts COGS (Repair Consumption only, excluding damaged write-offs/shrinkage) ÷ Average Inventory Value for the corresponding 90-day period.
             </p>
           </div>
           <span
@@ -165,7 +242,7 @@ export const ReportsPage: React.FC = () => {
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs font-mono tabular-nums">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 text-xs font-mono tabular-nums">
           <div>
             <div className="text-slate-400 font-sans">Beginning Value (90d ago)</div>
             <div className="text-slate-100 text-sm font-semibold mt-0.5">
@@ -185,9 +262,15 @@ export const ReportsPage: React.FC = () => {
             </div>
           </div>
           <div>
-            <div className="text-slate-400 font-sans">90-Day COGS Consumed</div>
+            <div className="text-slate-400 font-sans">90-Day Repair COGS</div>
             <div className="text-slate-100 text-sm font-semibold mt-0.5">
               {formatCad(metrics90.cogsInRangeCad)}
+            </div>
+          </div>
+          <div>
+            <div className="text-slate-400 font-sans">Shrinkage / Write-Offs (90d)</div>
+            <div className="text-rose-300 text-sm font-semibold mt-0.5">
+              {formatCad(metrics90.shrinkageInRangeCad)}
             </div>
           </div>
         </div>
