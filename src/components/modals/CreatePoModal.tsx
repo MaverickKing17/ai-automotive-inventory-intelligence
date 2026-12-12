@@ -10,6 +10,12 @@ export interface DraftPoLineSeed {
   unitCostCad: number;
 }
 
+interface DraftPoLineInput {
+  productId: string;
+  orderedQty: string;
+  unitCostCad: string;
+}
+
 interface CreatePoModalProps {
   open: boolean;
   initialSupplierId?: string;
@@ -17,6 +23,12 @@ interface CreatePoModalProps {
   source?: PurchaseOrder['source'];
   onClose: () => void;
   onCreated?: (poNumber: string) => void;
+}
+
+function parseStrictNumber(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return NaN;
+  return Number(trimmed);
 }
 
 export const CreatePoModal: React.FC<CreatePoModalProps> = ({
@@ -34,7 +46,7 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   const [locationId, setLocationId] = useState('');
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState('');
   const [notes, setNotes] = useState('');
-  const [lines, setLines] = useState<DraftPoLineSeed[]>([]);
+  const [lines, setLines] = useState<DraftPoLineInput[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,40 +70,31 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
     );
 
     if (initialLines && initialLines.length > 0) {
-      setLines(initialLines);
-    } else if (activeProducts[0]) {
-      setLines([
-        {
-          productId: activeProducts[0].id,
-          orderedQty: 5,
-          unitCostCad: activeProducts[0].purchaseCostCad,
-        },
-      ]);
+      setLines(
+        initialLines.map((l) => ({
+          productId: l.productId,
+          orderedQty: String(l.orderedQty),
+          unitCostCad: String(l.unitCostCad),
+        }))
+      );
     } else {
-      setLines([]);
+      setLines([{ productId: '', orderedQty: '', unitCostCad: '' }]);
     }
   }, [open, initialSupplierId, initialLines, source, state.activeLocationId, state.locations, state.suppliers]);
 
   if (!open) return null;
 
-  const subtotal = lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
+  const subtotal = lines.reduce((s, l) => {
+    const qty = parseStrictNumber(l.orderedQty);
+    const cost = parseStrictNumber(l.unitCostCad);
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) return s;
+    return s + qty * cost;
+  }, 0);
   const taxAmount = subtotal * state.settings.taxConfig.totalRate;
   const total = subtotal + taxAmount;
 
   const handleAddLine = () => {
-    const candidate =
-      activeProducts.find((p) => p.supplierId === supplierId && !lines.some((l) => l.productId === p.id)) ??
-      activeProducts.find((p) => !lines.some((l) => l.productId === p.id)) ??
-      activeProducts[0];
-    if (!candidate) return;
-    setLines([
-      ...lines,
-      {
-        productId: candidate.id,
-        orderedQty: Math.max(1, candidate.reorderPoint),
-        unitCostCad: candidate.purchaseCostCad,
-      },
-    ]);
+    setLines([...lines, { productId: '', orderedQty: '', unitCostCad: '' }]);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -103,7 +106,11 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
       expectedDeliveryDate,
       notes,
       source,
-      lines,
+      lines: lines.map((l) => ({
+        productId: l.productId,
+        orderedQty: parseStrictNumber(l.orderedQty),
+        unitCostCad: parseStrictNumber(l.unitCostCad),
+      })),
     });
     if (!res.ok) {
       setError(res.error);
@@ -135,7 +142,7 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
+        <form noValidate onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-5">
           {error && (
             <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
               {error}
@@ -225,83 +232,93 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
             </div>
 
             <div className="border border-[#222936] rounded-md divide-y divide-[#222936]">
-              {lines.map((line, index) => (
-                <div
-                  key={`${line.productId}-${index}`}
-                  className="p-3 grid grid-cols-12 gap-2 items-center bg-[#0D1117]"
-                >
-                  <div className="col-span-12 sm:col-span-6">
-                    <select
-                      value={line.productId}
-                      onChange={(e) => {
-                        const prod = activeProducts.find((p) => p.id === e.target.value);
-                        const next = [...lines];
-                        next[index] = {
-                          ...next[index],
-                          productId: e.target.value,
-                          unitCostCad: prod?.purchaseCostCad ?? next[index].unitCostCad,
-                        };
-                        setLines(next);
-                      }}
-                      className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-xs text-slate-100"
-                    >
-                      {activeProducts.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.sku} — {p.name}
-                        </option>
-                      ))}
-                    </select>
+              {lines.map((line, index) => {
+                const qtyNum = parseStrictNumber(line.orderedQty);
+                const costNum = parseStrictNumber(line.unitCostCad);
+                const lineSubtotal =
+                  Number.isFinite(qtyNum) && qtyNum > 0 && Number.isFinite(costNum) && costNum >= 0
+                    ? qtyNum * costNum
+                    : 0;
+                return (
+                  <div
+                    key={`${index}`}
+                    className="p-3 grid grid-cols-12 gap-2 items-center bg-[#0D1117]"
+                  >
+                    <div className="col-span-12 sm:col-span-6">
+                      <select
+                        value={line.productId}
+                        onChange={(e) => {
+                          const prod = activeProducts.find((p) => p.id === e.target.value);
+                          const next = [...lines];
+                          next[index] = {
+                            ...next[index],
+                            productId: e.target.value,
+                            unitCostCad: prod ? String(prod.purchaseCostCad) : '',
+                          };
+                          setLines(next);
+                        }}
+                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                      >
+                        <option value="">Select automotive part (SKU)...</option>
+                        {activeProducts.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.sku} — {p.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="col-span-4 sm:col-span-2">
+                      <input
+                        type="number"
+                        step="any"
+                        placeholder="Qty"
+                        value={line.orderedQty}
+                        onChange={(e) => {
+                          const next = [...lines];
+                          next[index] = {
+                            ...next[index],
+                            orderedQty: e.target.value,
+                          };
+                          setLines(next);
+                        }}
+                        aria-label="Order quantity"
+                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                      />
+                    </div>
+                    <div className="col-span-4 sm:col-span-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="Cost"
+                        value={line.unitCostCad}
+                        onChange={(e) => {
+                          const next = [...lines];
+                          next[index] = {
+                            ...next[index],
+                            unitCostCad: e.target.value,
+                          };
+                          setLines(next);
+                        }}
+                        aria-label="Unit cost CAD"
+                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                      />
+                    </div>
+                    <div className="col-span-3 sm:col-span-1 text-right text-xs font-mono tabular-nums text-slate-200">
+                      {formatCad(lineSubtotal)}
+                    </div>
+                    <div className="col-span-1 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setLines(lines.filter((_, idx) => idx !== index))}
+                        className="p-1 text-slate-500 hover:text-rose-400"
+                        aria-label="Remove line"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="col-span-4 sm:col-span-2">
-                    <input
-                      type="number"
-                      min={1}
-                      value={line.orderedQty}
-                      onChange={(e) => {
-                        const next = [...lines];
-                        next[index] = {
-                          ...next[index],
-                          orderedQty: Math.max(1, Number(e.target.value)),
-                        };
-                        setLines(next);
-                      }}
-                      aria-label="Order quantity"
-                      className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
-                    />
-                  </div>
-                  <div className="col-span-4 sm:col-span-2">
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      value={line.unitCostCad}
-                      onChange={(e) => {
-                        const next = [...lines];
-                        next[index] = {
-                          ...next[index],
-                          unitCostCad: Math.max(0, Number(e.target.value)),
-                        };
-                        setLines(next);
-                      }}
-                      aria-label="Unit cost CAD"
-                      className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
-                    />
-                  </div>
-                  <div className="col-span-3 sm:col-span-1 text-right text-xs font-mono tabular-nums text-slate-200">
-                    {formatCad(line.orderedQty * line.unitCostCad)}
-                  </div>
-                  <div className="col-span-1 text-right">
-                    <button
-                      type="button"
-                      onClick={() => setLines(lines.filter((_, idx) => idx !== index))}
-                      className="p-1 text-slate-500 hover:text-rose-400"
-                      aria-label="Remove line"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 

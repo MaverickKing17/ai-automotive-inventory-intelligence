@@ -22,7 +22,8 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
   const { state, can, transitionPoStatus, receivePoQuantities } = useInventoryStore();
   const [statusFilter, setStatusFilter] = useState<PurchaseOrderStatus | 'ALL'>('ALL');
   const [receivingPo, setReceivingPo] = useState<PurchaseOrder | null>(null);
-  const [receiveInputs, setReceiveInputs] = useState<Record<string, number>>({});
+  const [receiveInputs, setReceiveInputs] = useState<Record<string, string>>({});
+  const [receiveError, setReceiveError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const filteredPos = useMemo(() => {
@@ -45,19 +46,27 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
   };
 
   const openReceiveModal = (po: PurchaseOrder) => {
-    const initial: Record<string, number> = {};
+    const initial: Record<string, string> = {};
     for (const line of po.lines) {
-      initial[line.id] = Math.max(0, line.orderedQty - line.receivedQty);
+      initial[line.id] = String(Math.max(0, line.orderedQty - line.receivedQty));
     }
     setReceiveInputs(initial);
+    setReceiveError(null);
     setReceivingPo(po);
   };
 
   const submitReceiving = (e: React.FormEvent) => {
     e.preventDefault();
     if (!receivingPo) return;
-    const res = receivePoQuantities(receivingPo.id, receiveInputs);
+    setReceiveError(null);
+    const numericMap: Record<string, number> = {};
+    for (const line of receivingPo.lines) {
+      const raw = (receiveInputs[line.id] ?? '').trim();
+      numericMap[line.id] = raw === '' ? NaN : Number(raw);
+    }
+    const res = receivePoQuantities(receivingPo.id, numericMap);
     if (!res.ok) {
+      setReceiveError(res.error);
       setFeedback({ type: 'err', text: res.error });
       return;
     }
@@ -216,17 +225,50 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                       </>
                     )}
                     {po.status === 'Approved' && (
-                      <button
-                        type="button"
-                        onClick={() => handleStatusChange(po.id, 'Ordered')}
-                        disabled={!can('APPROVE_PO')}
-                        className="px-3 py-1.5 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        Mark Ordered with Supplier
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(po.id, 'Ordered')}
+                          disabled={!can('APPROVE_PO')}
+                          className="px-3 py-1.5 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Mark Ordered with Supplier
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(po.id, 'Cancelled')}
+                          disabled={!can('APPROVE_PO')}
+                          className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Cancel
+                        </button>
+                      </>
                     )}
-                    {(po.status === 'Ordered' || po.status === 'Partially Received') && (
+                    {po.status === 'Ordered' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openReceiveModal(po)}
+                          disabled={!can('RECEIVE_PO')}
+                          className="px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <PackageCheck className="w-3.5 h-3.5" />
+                          Receive Stock
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(po.id, 'Cancelled')}
+                          disabled={!can('APPROVE_PO')}
+                          className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Cancel
+                        </button>
+                      </>
+                    )}
+                    {po.status === 'Partially Received' && (
                       <button
                         type="button"
                         onClick={() => openReceiveModal(po)}
@@ -311,7 +353,12 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
               </p>
             </div>
 
-            <form onSubmit={submitReceiving} className="space-y-4">
+            <form noValidate onSubmit={submitReceiving} className="space-y-4">
+              {receiveError && (
+                <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                  {receiveError}
+                </div>
+              )}
               <div className="divide-y divide-[#222936] border border-[#222936] rounded-md">
                 {receivingPo.lines.map((line) => {
                   const remaining = Math.max(0, line.orderedQty - line.receivedQty);
@@ -330,17 +377,16 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                       </div>
                       <input
                         type="number"
-                        min={0}
-                        max={remaining}
+                        step="any"
                         disabled={remaining === 0}
-                        value={receiveInputs[line.id] ?? 0}
+                        value={receiveInputs[line.id] ?? '0'}
                         onChange={(e) =>
                           setReceiveInputs({
                             ...receiveInputs,
-                            [line.id]: Math.max(0, Math.min(remaining, Number(e.target.value))),
+                            [line.id]: e.target.value,
                           })
                         }
-                        className="w-24 bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-100 text-right"
+                        className="w-24 bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-100 text-right disabled:opacity-50"
                       />
                     </div>
                   );
@@ -350,7 +396,10 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setReceivingPo(null)}
+                  onClick={() => {
+                    setReceivingPo(null);
+                    setReceiveError(null);
+                  }}
                   className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648]"
                 >
                   Cancel

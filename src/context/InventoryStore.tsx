@@ -507,6 +507,29 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeUser.role, can, state]
   );
 
+  const generateNextPoNumber = useCallback((purchaseOrders: PurchaseOrder[]): string => {
+    const year = new Date().getFullYear();
+    const prefix = `PO-${year}-`;
+    const existingSet = new Set(purchaseOrders.map((po) => po.poNumber.toUpperCase()));
+    let maxSeq = 0;
+
+    for (const po of purchaseOrders) {
+      const match = /^PO-(\d{4})-(\d+)$/i.exec(po.poNumber.trim());
+      if (!match) continue;
+      const poYear = Number(match[1]);
+      const seq = Number(match[2]);
+      if (poYear === year && Number.isFinite(seq) && seq > maxSeq) {
+        maxSeq = seq;
+      }
+    }
+
+    let candidate = maxSeq + 1;
+    while (existingSet.has(`${prefix}${String(candidate).padStart(3, '0')}`)) {
+      candidate++;
+    }
+    return `${prefix}${String(candidate).padStart(3, '0')}`;
+  }, []);
+
   const createPurchaseOrder = useCallback(
     (input: CreatePoInput) => {
       if (!can('CREATE_PO')) {
@@ -516,35 +539,115 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!supplier) {
         return { ok: false as const, error: 'Please select a valid supplier.' };
       }
+      const poLocation = state.locations.find((loc) => loc.id === input.locationId);
+      if (!poLocation) {
+        return { ok: false as const, error: 'Please select a valid receiving location.' };
+      }
+      if (!input.expectedDeliveryDate?.trim()) {
+        return { ok: false as const, error: 'Expected delivery date is required.' };
+      }
       if (input.lines.length === 0) {
         return { ok: false as const, error: 'Purchase order must include at least one line item.' };
       }
 
       const lines: PurchaseOrderLine[] = [];
-      for (const l of input.lines) {
+      const seenProductIds = new Set<string>();
+
+      for (let i = 0; i < input.lines.length; i++) {
+        const l = input.lines[i];
+        const lineNum = i + 1;
+
+        if (!l.productId || !l.productId.trim()) {
+          return { ok: false as const, error: `Line ${lineNum}: Please select a product SKU.` };
+        }
         const prod = state.products.find((p) => p.id === l.productId);
-        if (!prod || l.orderedQty <= 0) continue;
+        if (!prod) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum}: Unknown product (${l.productId}) not found in inventory ledger.`,
+          };
+        }
+        if (prod.status === 'Archived') {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Archived products cannot be added to a purchase order.`,
+          };
+        }
+        if (seenProductIds.has(prod.id)) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Duplicate line for the same product. Please combine duplicate lines into one.`,
+          };
+        }
+        seenProductIds.add(prod.id);
+
+        if (prod.supplierId !== supplier.id) {
+          const prodSupplierName =
+            state.suppliers.find((s) => s.id === prod.supplierId)?.name ?? 'another supplier';
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Product supplier (${prodSupplierName}) differs from PO supplier (${supplier.name}).`,
+          };
+        }
+        if (prod.locationId !== input.locationId) {
+          const prodLocCode =
+            state.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Product location (${prodLocCode}) differs from PO location (${poLocation.code}).`,
+          };
+        }
+
+        if (!Number.isFinite(l.orderedQty) || Number.isNaN(l.orderedQty) || l.orderedQty <= 0) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Order quantity must be greater than 0.`,
+          };
+        }
+        const roundedQty = Math.round(l.orderedQty);
+        if (roundedQty <= 0) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Fractional quantity (${l.orderedQty}) rounds to 0; enter at least 1.`,
+          };
+        }
+        if (
+          (prod.unitOfMeasure === 'Each' ||
+            prod.unitOfMeasure === 'Set' ||
+            prod.unitOfMeasure === 'Pair') &&
+          !Number.isInteger(l.orderedQty)
+        ) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Quantity for unit "${prod.unitOfMeasure}" must be a whole number.`,
+          };
+        }
+
+        if (!Number.isFinite(l.unitCostCad) || Number.isNaN(l.unitCostCad) || l.unitCostCad < 0) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Unit cost (CAD) cannot be negative or invalid.`,
+          };
+        }
+
         lines.push({
-          id: `pol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: `pol-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
           productId: prod.id,
           sku: prod.sku,
           productName: prod.name,
-          orderedQty: Math.round(l.orderedQty),
+          orderedQty: roundedQty,
           receivedQty: 0,
           unitCostCad: l.unitCostCad,
         });
       }
-      if (lines.length === 0) {
-        return { ok: false as const, error: 'No valid line items with quantity > 0.' };
-      }
 
       const nowIso = new Date().toISOString();
-      const nextNum = 107 + state.purchaseOrders.length;
+      const poNumber = generateNextPoNumber(state.purchaseOrders);
       const po: PurchaseOrder = {
         id: `po-${Date.now()}`,
         shopId: state.settings.shopId,
         locationId: input.locationId,
-        poNumber: `PO-2026-${nextNum}`,
+        poNumber,
         supplierId: supplier.id,
         supplierName: supplier.name,
         status: 'Draft',
@@ -580,7 +683,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const, po };
     },
-    [activeUser, can, state.products, state.purchaseOrders.length, state.settings, state.suppliers]
+    [
+      activeUser,
+      can,
+      generateNextPoNumber,
+      state.locations,
+      state.products,
+      state.purchaseOrders,
+      state.settings,
+      state.suppliers,
+    ]
   );
 
   const transitionPoStatus = useCallback(
@@ -593,6 +705,30 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       const existing = state.purchaseOrders.find((p) => p.id === poId);
       if (!existing) return { ok: false as const, error: 'Purchase order not found.' };
+
+      if (nextStatus === 'Partially Received' || nextStatus === 'Received') {
+        return {
+          ok: false as const,
+          error: `Cannot manually set ${existing.poNumber} to "${nextStatus}". Receiving statuses are set only when stock is received.`,
+        };
+      }
+
+      const ALLOWED_MANUAL_TRANSITIONS: Record<PurchaseOrderStatus, PurchaseOrderStatus[]> = {
+        Draft: ['Approved', 'Cancelled'],
+        Approved: ['Ordered', 'Cancelled'],
+        Ordered: ['Cancelled'],
+        'Partially Received': [],
+        Received: [],
+        Cancelled: [],
+      };
+
+      const allowed = ALLOWED_MANUAL_TRANSITIONS[existing.status];
+      if (!allowed.includes(nextStatus)) {
+        return {
+          ok: false as const,
+          error: `Illegal status transition for ${existing.poNumber}: "${existing.status}" cannot change to "${nextStatus}".`,
+        };
+      }
 
       const nowIso = new Date().toISOString();
       setState((prev) => ({
@@ -637,36 +773,111 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const existingPo = state.purchaseOrders.find((p) => p.id === poId);
       if (!existingPo) return { ok: false as const, error: 'Purchase order not found.' };
 
+      if (existingPo.status !== 'Ordered' && existingPo.status !== 'Partially Received') {
+        return {
+          ok: false as const,
+          error: `Cannot receive ${existingPo.poNumber}: PO status is "${existingPo.status}". Only "Ordered" or "Partially Received" purchase orders can be received.`,
+        };
+      }
+
+      const validatedQuantities: Record<string, number> = {};
+      let totalRequested = 0;
+
+      // Pre-validate every line atomically before applying any inventory movement
+      for (const line of existingPo.lines) {
+        const remaining = Math.max(0, line.orderedQty - line.receivedQty);
+        const hasInput = Object.prototype.hasOwnProperty.call(receivedByLine, line.id);
+        const rawQty = hasInput ? receivedByLine[line.id] : 0;
+
+        if (!Number.isFinite(rawQty) || Number.isNaN(rawQty)) {
+          return {
+            ok: false as const,
+            error: `Invalid receiving quantity for SKU ${line.sku}.`,
+          };
+        }
+        if (rawQty < 0) {
+          return {
+            ok: false as const,
+            error: `Receiving quantity for SKU ${line.sku} cannot be negative.`,
+          };
+        }
+        if (rawQty > remaining) {
+          return {
+            ok: false as const,
+            error: `Cannot receive ${rawQty} for SKU ${line.sku}; only ${remaining} unit(s) remaining on ${existingPo.poNumber}.`,
+          };
+        }
+
+        if (remaining > 0 || rawQty > 0) {
+          const prod = state.products.find((p) => p.id === line.productId);
+          if (!prod) {
+            return {
+              ok: false as const,
+              error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} was not found in the inventory ledger.`,
+            };
+          }
+          if (prod.status === 'Archived') {
+            return {
+              ok: false as const,
+              error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} is archived. Restore it before receiving stock.`,
+            };
+          }
+          if (
+            rawQty > 0 &&
+            (prod.unitOfMeasure === 'Each' ||
+              prod.unitOfMeasure === 'Set' ||
+              prod.unitOfMeasure === 'Pair') &&
+            !Number.isInteger(rawQty)
+          ) {
+            return {
+              ok: false as const,
+              error: `Receiving quantity for SKU ${line.sku} (${prod.unitOfMeasure}) must be a whole number.`,
+            };
+          }
+        }
+
+        validatedQuantities[line.id] = rawQty;
+        totalRequested += rawQty;
+      }
+
+      if (totalRequested <= 0) {
+        return { ok: false as const, error: 'Enter at least one quantity to receive.' };
+      }
+
       let workingState = state;
       let totalReceivedNow = 0;
+      const updatedLines: PurchaseOrderLine[] = [];
 
-      const updatedLines = existingPo.lines.map((line) => {
-        const qtyNow = Math.max(0, Math.round(receivedByLine[line.id] ?? 0));
-        const remaining = Math.max(0, line.orderedQty - line.receivedQty);
-        const applied = Math.min(qtyNow, remaining);
-        if (applied > 0) {
-          totalReceivedNow += applied;
+      for (const line of existingPo.lines) {
+        const qtyNow = validatedQuantities[line.id] ?? 0;
+        let applied = 0;
+
+        if (qtyNow > 0) {
           const moveRes = applyStockMovement(workingState, {
             productId: line.productId,
             type: 'PURCHASE_RECEIVED',
-            quantity: applied,
+            quantity: qtyNow,
             reason: `Received against ${existingPo.poNumber} from ${existingPo.supplierName}`,
             referenceType: 'PO',
             referenceCode: existingPo.poNumber,
             locationId: existingPo.locationId,
           });
-          if ('nextState' in moveRes) {
-            workingState = moveRes.nextState;
+          if ('error' in moveRes) {
+            return { ok: false as const, error: moveRes.error };
           }
+          workingState = moveRes.nextState;
+          applied = moveRes.movement.quantityDelta;
+          totalReceivedNow += applied;
         }
-        return {
+
+        updatedLines.push({
           ...line,
           receivedQty: line.receivedQty + applied,
-        };
-      });
+        });
+      }
 
-      if (totalReceivedNow === 0) {
-        return { ok: false as const, error: 'Enter at least 1 unit to receive.' };
+      if (totalReceivedNow <= 0) {
+        return { ok: false as const, error: 'Enter at least one quantity to receive.' };
       }
 
       const allReceived = updatedLines.every((l) => l.receivedQty >= l.orderedQty);

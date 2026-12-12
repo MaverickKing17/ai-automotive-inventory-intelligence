@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
-import { getAvailableQuantity } from '../../services/inventoryEngine';
+import { previewStockMovement } from '../../services/inventoryEngine';
 import { StockMovement, StockMovementType } from '../../types/inventory';
 
 const MOVEMENT_TYPES: { value: StockMovementType; label: string; hint: string }[] = [
@@ -58,6 +58,12 @@ interface MovementModalProps {
   onClose: () => void;
 }
 
+function parseStrictNumber(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return NaN;
+  return Number(trimmed);
+}
+
 export const MovementModal: React.FC<MovementModalProps> = ({
   open,
   preselectedProductId,
@@ -71,9 +77,10 @@ export const MovementModal: React.FC<MovementModalProps> = ({
 
   const [productId, setProductId] = useState('');
   const [type, setType] = useState<StockMovementType>('REPAIR_CONSUMED');
-  const [quantity, setQuantity] = useState(1);
+  const [quantityInput, setQuantityInput] = useState('1');
   const [adjustmentDirection, setAdjustmentDirection] = useState<'increase' | 'decrease'>('decrease');
-  const [releaseReserved, setReleaseReserved] = useState(false);
+  const [releaseReservedInput, setReleaseReservedInput] = useState('0');
+  const [releaseManuallyEdited, setReleaseManuallyEdited] = useState(false);
   const [referenceType, setReferenceType] = useState<StockMovement['referenceType']>('REPAIR_ORDER');
   const [referenceCode, setReferenceCode] = useState('');
   const [destinationLocation, setDestinationLocation] = useState('');
@@ -87,11 +94,15 @@ export const MovementModal: React.FC<MovementModalProps> = ({
       preselectedProductId && activeProducts.some((p) => p.id === preselectedProductId)
         ? preselectedProductId
         : activeProducts[0]?.id ?? '';
+    const initialProd = activeProducts.find((p) => p.id === initialId);
+    const initialReserved = initialProd?.reservedQuantity ?? 0;
+
     setProductId(initialId);
     setType('REPAIR_CONSUMED');
-    setQuantity(1);
+    setQuantityInput('1');
     setAdjustmentDirection('decrease');
-    setReleaseReserved(false);
+    setReleaseReservedInput(String(Math.min(1, initialReserved)));
+    setReleaseManuallyEdited(false);
     setReferenceType('REPAIR_ORDER');
     setReferenceCode('');
     setDestinationLocation('');
@@ -119,35 +130,70 @@ export const MovementModal: React.FC<MovementModalProps> = ({
   if (!open) return null;
 
   const selectedProduct = state.products.find((p) => p.id === productId);
-  const currentOnHand = selectedProduct?.quantityOnHand ?? 0;
-  const currentReserved = selectedProduct?.reservedQuantity ?? 0;
-  const currentAvailable = selectedProduct ? getAvailableQuantity(selectedProduct) : 0;
+  const parsedQty = parseStrictNumber(quantityInput);
+  const isDeductionType =
+    type === 'REPAIR_CONSUMED' ||
+    type === 'SUPPLIER_RETURN' ||
+    type === 'DAMAGED_WRITEOFF' ||
+    (type === 'STOCK_ADJUSTMENT' && adjustmentDirection === 'decrease');
 
-  let delta = 0;
-  if (type === 'PURCHASE_RECEIVED' || type === 'CUSTOMER_RETURN') delta = quantity;
-  else if (type === 'REPAIR_CONSUMED' || type === 'SUPPLIER_RETURN' || type === 'DAMAGED_WRITEOFF')
-    delta = -quantity;
-  else if (type === 'STOCK_ADJUSTMENT')
-    delta = adjustmentDirection === 'decrease' ? -quantity : quantity;
+  const showReleaseInput =
+    Boolean(selectedProduct) && isDeductionType && (selectedProduct?.reservedQuantity ?? 0) > 0;
+  const parsedRelease = showReleaseInput ? parseStrictNumber(releaseReservedInput) : 0;
 
-  const projectedOnHand = currentOnHand + delta;
-  let projectedReserved = currentReserved;
-  if (type === 'STOCK_RESERVATION') {
-    projectedReserved = currentReserved + quantity;
-  } else if (type === 'RESERVATION_RELEASE') {
-    projectedReserved = currentReserved - quantity;
-  } else if (type === 'REPAIR_CONSUMED' && releaseReserved) {
-    projectedReserved = Math.max(0, currentReserved - quantity);
-  } else {
-    projectedReserved = Math.min(currentReserved, Math.max(0, projectedOnHand));
-  }
-  const projectedAvailable = projectedOnHand - projectedReserved;
-  const invalidProjection =
-    projectedOnHand < 0 ||
-    projectedReserved < 0 ||
-    projectedAvailable < 0 ||
-    (type === 'STOCK_RESERVATION' && quantity > currentAvailable) ||
-    (type === 'RESERVATION_RELEASE' && quantity > currentReserved);
+  const preview = selectedProduct
+    ? previewStockMovement(selectedProduct, {
+        type,
+        quantity: parsedQty,
+        adjustmentDirection,
+        releaseReserved: parsedRelease,
+      })
+    : null;
+
+  const qtyValidForDisplay = Number.isFinite(parsedQty) && parsedQty > 0;
+  const releaseValidForDisplay = !showReleaseInput || (Number.isFinite(parsedRelease) && parsedRelease >= 0);
+  const projectionValidForDisplay = qtyValidForDisplay && releaseValidForDisplay;
+  const blockReason = preview?.error ?? null;
+
+  const handleProductChange = (nextId: string) => {
+    setProductId(nextId);
+    const nextProd = activeProducts.find((p) => p.id === nextId);
+    const nextReserved = nextProd?.reservedQuantity ?? 0;
+    if (type === 'REPAIR_CONSUMED') {
+      setReleaseReservedInput(
+        Number.isFinite(parsedQty) && parsedQty > 0
+          ? String(Math.min(parsedQty, nextReserved))
+          : '0'
+      );
+    } else {
+      setReleaseReservedInput('0');
+    }
+    setReleaseManuallyEdited(false);
+  };
+
+  const handleTypeChange = (nextType: StockMovementType) => {
+    setType(nextType);
+    const reserved = selectedProduct?.reservedQuantity ?? 0;
+    if (nextType === 'REPAIR_CONSUMED') {
+      setReleaseReservedInput(
+        Number.isFinite(parsedQty) && parsedQty > 0 ? String(Math.min(parsedQty, reserved)) : '0'
+      );
+    } else {
+      setReleaseReservedInput('0');
+    }
+    setReleaseManuallyEdited(false);
+  };
+
+  const handleQuantityChange = (val: string) => {
+    setQuantityInput(val);
+    if (type === 'REPAIR_CONSUMED' && !releaseManuallyEdited) {
+      const nextQty = parseStrictNumber(val);
+      const reserved = selectedProduct?.reservedQuantity ?? 0;
+      if (Number.isFinite(nextQty) && nextQty > 0) {
+        setReleaseReservedInput(String(Math.min(nextQty, reserved)));
+      }
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,9 +201,9 @@ export const MovementModal: React.FC<MovementModalProps> = ({
     const res = recordMovement({
       productId,
       type,
-      quantity,
+      quantity: parsedQty,
       adjustmentDirection,
-      releaseReserved,
+      releaseReserved: parsedRelease,
       referenceType,
       referenceCode,
       destinationLocation,
@@ -192,7 +238,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        <form noValidate onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
             <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
               {error}
@@ -206,7 +252,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             <select
               required
               value={productId}
-              onChange={(e) => setProductId(e.target.value)}
+              onChange={(e) => handleProductChange(e.target.value)}
               className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
             >
               {activeProducts.map((p) => (
@@ -217,43 +263,70 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </select>
           </div>
 
-          {selectedProduct && (
-            <div className="grid grid-cols-3 gap-3 p-3 rounded-md bg-[#0D1117] border border-[#222936] text-xs">
-              <div>
-                <div className="text-slate-400">On Hand</div>
-                <div className="font-mono tabular-nums text-sm font-semibold text-slate-100 mt-0.5">
-                  {selectedProduct.quantityOnHand} →{' '}
-                  <span className={projectedOnHand < 0 ? 'text-rose-400' : 'text-slate-100'}>
-                    {projectedOnHand}
-                  </span>{' '}
-                  <span className="text-[11px] font-normal text-slate-400">
-                    {selectedProduct.unitOfMeasure}
-                  </span>
+          {selectedProduct && preview && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-3 gap-3 p-3 rounded-md bg-[#0D1117] border border-[#222936] text-xs">
+                <div>
+                  <div className="text-slate-400">On Hand</div>
+                  <div className="font-mono tabular-nums text-sm font-semibold text-slate-100 mt-0.5">
+                    {preview.previousOnHand} →{' '}
+                    <span
+                      className={
+                        !projectionValidForDisplay
+                          ? 'text-slate-400'
+                          : preview.newOnHand < 0 || preview.newOnHand < preview.newReserved
+                          ? 'text-rose-400'
+                          : 'text-slate-100'
+                      }
+                    >
+                      {projectionValidForDisplay ? preview.newOnHand : '—'}
+                    </span>{' '}
+                    <span className="text-[11px] font-normal text-slate-400">
+                      {selectedProduct.unitOfMeasure}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Reserved</div>
+                  <div className="font-mono tabular-nums text-sm font-semibold text-slate-200 mt-0.5">
+                    {preview.previousReserved} →{' '}
+                    <span
+                      className={
+                        !projectionValidForDisplay
+                          ? 'text-slate-400'
+                          : preview.newReserved < 0 || preview.newReserved > preview.newOnHand
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
+                      }
+                    >
+                      {projectionValidForDisplay ? preview.newReserved : '—'}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Available</div>
+                  <div
+                    className={`font-mono tabular-nums text-sm font-semibold mt-0.5 ${
+                      !projectionValidForDisplay
+                        ? 'text-slate-400'
+                        : blockReason
+                        ? 'text-rose-400'
+                        : preview.newAvailable <= selectedProduct.reorderPoint
+                        ? 'text-amber-400'
+                        : 'text-cyan-400'
+                    }`}
+                  >
+                    {preview.previousAvailable} →{' '}
+                    {projectionValidForDisplay ? preview.newAvailable : '—'}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-slate-400">Reserved</div>
-                <div className="font-mono tabular-nums text-sm font-semibold text-slate-200 mt-0.5">
-                  {currentReserved} →{' '}
-                  <span className={projectedReserved < 0 ? 'text-rose-400' : 'text-amber-300'}>
-                    {projectedReserved}
-                  </span>
+
+              {blockReason && (
+                <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                  {blockReason}
                 </div>
-              </div>
-              <div>
-                <div className="text-slate-400">Available</div>
-                <div
-                  className={`font-mono tabular-nums text-sm font-semibold mt-0.5 ${
-                    invalidProjection
-                      ? 'text-rose-400'
-                      : projectedAvailable <= selectedProduct.reorderPoint
-                      ? 'text-amber-400'
-                      : 'text-cyan-400'
-                  }`}
-                >
-                  {currentAvailable} → {projectedAvailable}
-                </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -264,7 +337,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               </label>
               <select
                 value={type}
-                onChange={(e) => setType(e.target.value as StockMovementType)}
+                onChange={(e) => handleTypeChange(e.target.value as StockMovementType)}
                 className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
               >
                 {MOVEMENT_TYPES.map((t) => (
@@ -282,10 +355,11 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               <label className="block text-xs font-medium text-slate-300 mb-1">Quantity *</label>
               <input
                 type="number"
-                min={1}
+                step="any"
                 required
-                value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Number(e.target.value)))}
+                value={quantityInput}
+                onChange={(e) => handleQuantityChange(e.target.value)}
+                aria-label="Quantity"
                 className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-cyan-500"
               />
             </div>
@@ -299,14 +373,18 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setAdjustmentDirection('increase')}
+                  onClick={() => {
+                    setAdjustmentDirection('increase');
+                    setReleaseReservedInput('0');
+                    setReleaseManuallyEdited(false);
+                  }}
                   className={`flex-1 py-2 rounded-md text-xs font-medium border ${
                     adjustmentDirection === 'increase'
                       ? 'bg-cyan-500/15 border-cyan-500 text-cyan-300'
                       : 'bg-[#0D1117] border-[#2A3344] text-slate-300'
                   }`}
                 >
-                  Increase (+{quantity})
+                  Increase (+{qtyValidForDisplay ? parsedQty : '?'})
                 </button>
                 <button
                   type="button"
@@ -317,23 +395,38 @@ export const MovementModal: React.FC<MovementModalProps> = ({
                       : 'bg-[#0D1117] border-[#2A3344] text-slate-300'
                   }`}
                 >
-                  Decrease (−{quantity})
+                  Decrease (−{qtyValidForDisplay ? parsedQty : '?'})
                 </button>
               </div>
             </div>
           )}
 
-          {type === 'REPAIR_CONSUMED' && selectedProduct && selectedProduct.reservedQuantity > 0 && (
-            <label className="flex items-center gap-2 text-xs text-slate-300">
+          {showReleaseInput && selectedProduct && (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-slate-300">
+                  Release Reserved Units (of {selectedProduct.reservedQuantity} reserved)
+                </label>
+                <span className="text-[11px] text-slate-400">
+                  {type === 'REPAIR_CONSUMED'
+                    ? 'Defaults to min(qty, reserved); change to 0 to keep jobs reserved'
+                    : 'Optional explicit reservation release on this deduction'}
+                </span>
+              </div>
               <input
-                type="checkbox"
-                checked={releaseReserved}
-                onChange={(e) => setReleaseReserved(e.target.checked)}
-                className="rounded border-slate-600 bg-[#0D1117]"
+                type="number"
+                min={0}
+                max={selectedProduct.reservedQuantity}
+                step="any"
+                value={releaseReservedInput}
+                onChange={(e) => {
+                  setReleaseManuallyEdited(true);
+                  setReleaseReservedInput(e.target.value);
+                }}
+                aria-label="Release reserved units"
+                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-cyan-500"
               />
-              Also release {Math.min(quantity, selectedProduct.reservedQuantity)} reserved unit(s)
-              allocated to this job
-            </label>
+            </div>
           )}
 
           {type === 'INVENTORY_TRANSFER' && (
@@ -409,7 +502,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={invalidProjection}
+              disabled={!selectedProduct || Boolean(blockReason)}
               className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               Post Transaction

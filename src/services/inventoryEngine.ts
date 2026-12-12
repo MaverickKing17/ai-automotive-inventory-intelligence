@@ -804,12 +804,112 @@ export interface RecordMovementInput {
   type: StockMovementType;
   quantity: number; // positive magnitude
   adjustmentDirection?: 'increase' | 'decrease';
-  releaseReserved?: boolean;
+  releaseReserved?: number;
   reason: string;
   referenceType?: StockMovement['referenceType'];
   referenceCode?: string;
   destinationLocation?: string;
   locationId?: string;
+}
+
+export interface StockMovementPreview {
+  previousOnHand: number;
+  newOnHand: number;
+  previousReserved: number;
+  newReserved: number;
+  previousAvailable: number;
+  newAvailable: number;
+  delta: number;
+  error: string | null;
+}
+
+export function previewStockMovement(
+  product: Product,
+  input: Pick<RecordMovementInput, 'type' | 'quantity' | 'adjustmentDirection' | 'releaseReserved'>
+): StockMovementPreview {
+  const previousOnHand = product.quantityOnHand;
+  const previousReserved = product.reservedQuantity;
+  const previousAvailable = getAvailableQuantity(product);
+
+  const invalidQty = !Number.isFinite(input.quantity) || Number.isNaN(input.quantity) || input.quantity <= 0;
+  const rawRelease = input.releaseReserved === undefined ? 0 : input.releaseReserved;
+  const invalidRelease = !Number.isFinite(rawRelease) || Number.isNaN(rawRelease) || rawRelease < 0;
+
+  let delta = 0;
+  if (!invalidQty) {
+    if (input.type === 'PURCHASE_RECEIVED' || input.type === 'CUSTOMER_RETURN') {
+      delta = input.quantity;
+    } else if (
+      input.type === 'REPAIR_CONSUMED' ||
+      input.type === 'SUPPLIER_RETURN' ||
+      input.type === 'DAMAGED_WRITEOFF'
+    ) {
+      delta = -input.quantity;
+    } else if (input.type === 'STOCK_ADJUSTMENT') {
+      delta = input.adjustmentDirection === 'decrease' ? -input.quantity : input.quantity;
+    }
+  }
+
+  const newOnHand = previousOnHand + delta;
+  let newReserved = previousReserved;
+  if (!invalidQty && input.type === 'STOCK_RESERVATION') {
+    newReserved = previousReserved + input.quantity;
+  } else if (!invalidQty && input.type === 'RESERVATION_RELEASE') {
+    newReserved = previousReserved - input.quantity;
+  } else if (!invalidRelease && delta < 0) {
+    newReserved = previousReserved - rawRelease;
+  }
+
+  const newAvailable = newOnHand - newReserved;
+
+  let error: string | null = null;
+  if (product.status === 'Archived') {
+    error = 'Cannot record stock movements against an archived SKU.';
+  } else if (invalidQty) {
+    error = 'Movement quantity must be greater than zero.';
+  } else if (invalidRelease) {
+    error = 'Reserved release quantity cannot be negative or invalid.';
+  } else if (
+    (input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE') &&
+    rawRelease > 0
+  ) {
+    error = 'Cannot specify a separate reservation release on a reservation or release movement.';
+  } else if (rawRelease > 0 && delta >= 0) {
+    error = 'Reserved units can only be released alongside a stock deduction movement.';
+  } else if (input.type === 'STOCK_RESERVATION') {
+    if (input.quantity > previousAvailable) {
+      error = `Cannot reserve ${input.quantity} ${product.unitOfMeasure}(s) for ${product.sku}. Only ${previousAvailable} available (${previousOnHand} on hand − ${previousReserved} reserved).`;
+    }
+  } else if (input.type === 'RESERVATION_RELEASE') {
+    if (input.quantity > previousReserved) {
+      error = `Cannot release ${input.quantity} reserved ${product.unitOfMeasure}(s) for ${product.sku}. Currently reserved: ${previousReserved}.`;
+    }
+  } else if (newOnHand < 0) {
+    error = `Insufficient physical stock for ${product.sku}. On hand is ${previousOnHand} ${product.unitOfMeasure}(s), cannot deduct ${Math.abs(delta)}.`;
+  } else if (delta < 0 && rawRelease > previousReserved) {
+    error = `Cannot release ${rawRelease} reserved ${product.unitOfMeasure}(s) for ${product.sku}. Currently reserved: ${previousReserved}.`;
+  } else if (delta < 0 && newOnHand < newReserved) {
+    const minReleaseNeeded = previousReserved - newOnHand;
+    const reservedUnitLabel = previousReserved === 1 ? 'unit' : 'units';
+    const releaseUnitLabel = minReleaseNeeded === 1 ? 'unit' : 'units';
+    if (rawRelease > 0) {
+      const remainingUnitLabel = newReserved === 1 ? 'unit' : 'units';
+      error = `On hand would fall to ${newOnHand}, below the ${newReserved} ${remainingUnitLabel} still reserved (${previousReserved} reserved minus ${rawRelease} released). Release at least ${minReleaseNeeded} total reserved ${releaseUnitLabel} or reduce the quantity.`;
+    } else {
+      error = `On hand would fall to ${newOnHand}, below the ${previousReserved} ${reservedUnitLabel} reserved for repair jobs. Release at least ${minReleaseNeeded} reserved ${releaseUnitLabel} or reduce the quantity.`;
+    }
+  }
+
+  return {
+    previousOnHand,
+    newOnHand,
+    previousReserved,
+    newReserved,
+    previousAvailable,
+    newAvailable,
+    delta,
+    error,
+  };
 }
 
 export function applyStockMovement(
@@ -821,65 +921,15 @@ export function applyStockMovement(
     return { error: 'Selected product was not found in the inventory ledger.' };
   }
   const product = state.products[productIndex];
-  if (product.status === 'Archived') {
-    return { error: 'Cannot record stock movements against an archived SKU.' };
-  }
-  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
-    return { error: 'Movement quantity must be greater than zero.' };
+  const preview = previewStockMovement(product, input);
+  if (preview.error) {
+    return { error: preview.error };
   }
   if (!input.reason.trim()) {
     return { error: 'A movement reason or work-order/PO note is required for auditability.' };
   }
 
-  let delta = 0;
-  let nextReserved = product.reservedQuantity;
-  const previousOnHand = product.quantityOnHand;
-  const previousReserved = product.reservedQuantity;
-
-  if (input.type === 'PURCHASE_RECEIVED' || input.type === 'CUSTOMER_RETURN') {
-    delta = input.quantity;
-  } else if (
-    input.type === 'REPAIR_CONSUMED' ||
-    input.type === 'SUPPLIER_RETURN' ||
-    input.type === 'DAMAGED_WRITEOFF'
-  ) {
-    delta = -input.quantity;
-  } else if (input.type === 'STOCK_ADJUSTMENT') {
-    delta = input.adjustmentDirection === 'decrease' ? -input.quantity : input.quantity;
-  } else if (input.type === 'INVENTORY_TRANSFER') {
-    delta = 0;
-  } else if (input.type === 'STOCK_RESERVATION') {
-    const currentAvailable = getAvailableQuantity(product);
-    if (input.quantity > currentAvailable) {
-      return {
-        error: `Cannot reserve ${input.quantity} ${product.unitOfMeasure}(s) for ${product.sku}. Only ${currentAvailable} available (${previousOnHand} on hand − ${previousReserved} reserved).`,
-      };
-    }
-    delta = 0;
-    nextReserved = previousReserved + input.quantity;
-  } else if (input.type === 'RESERVATION_RELEASE') {
-    if (input.quantity > previousReserved) {
-      return {
-        error: `Cannot release ${input.quantity} reserved ${product.unitOfMeasure}(s) for ${product.sku}. Currently reserved: ${previousReserved}.`,
-      };
-    }
-    delta = 0;
-    nextReserved = previousReserved - input.quantity;
-  }
-
-  const newOnHand = previousOnHand + delta;
-
-  if (newOnHand < 0) {
-    return {
-      error: `Insufficient physical stock for ${product.sku}. On hand is ${previousOnHand} ${product.unitOfMeasure}(s), cannot deduct ${Math.abs(delta)}.`,
-    };
-  }
-
-  if (input.type === 'REPAIR_CONSUMED' && input.releaseReserved) {
-    nextReserved = Math.max(0, previousReserved - input.quantity);
-  } else if (input.type !== 'STOCK_RESERVATION' && input.type !== 'RESERVATION_RELEASE') {
-    nextReserved = Math.min(previousReserved, newOnHand);
-  }
+  const { previousOnHand, newOnHand, previousReserved, newReserved, delta } = preview;
 
   const activeUser = state.users.find((u) => u.id === state.activeUserId) ?? state.users[0];
   const nowIso = new Date().toISOString();
@@ -897,7 +947,7 @@ export function applyStockMovement(
     previousOnHand,
     newOnHand,
     previousReserved,
-    newReserved: nextReserved,
+    newReserved,
     unitCostCad: product.purchaseCostCad,
     occurredAt: nowIso,
     userId: activeUser.id,
@@ -912,7 +962,7 @@ export function applyStockMovement(
   const updatedProduct: Product = {
     ...product,
     quantityOnHand: newOnHand,
-    reservedQuantity: nextReserved,
+    reservedQuantity: newReserved,
     storageLocation:
       input.type === 'INVENTORY_TRANSFER' && input.destinationLocation?.trim()
         ? input.destinationLocation.trim()
@@ -925,7 +975,9 @@ export function applyStockMovement(
 
   const summarySuffix =
     input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE'
-      ? `Reserved ${previousReserved} → ${nextReserved}`
+      ? `Reserved ${previousReserved} → ${newReserved}`
+      : previousReserved !== newReserved
+      ? `On Hand ${previousOnHand} → ${newOnHand}, Reserved ${previousReserved} → ${newReserved}`
       : `On Hand ${previousOnHand} → ${newOnHand}`;
 
   const auditEntry = {
