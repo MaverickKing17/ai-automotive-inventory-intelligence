@@ -1,0 +1,239 @@
+import React, { useMemo, useState } from 'react';
+import { ClipboardList, ShieldCheck } from 'lucide-react';
+import { DraftPoLineSeed } from '../components/modals/CreatePoModal';
+import { useInventoryStore } from '../context/InventoryStore';
+import { formatCad } from '../data/canadianConfig';
+import { computeReplenishmentRecommendations } from '../services/inventoryEngine';
+
+interface ReplenishmentPageProps {
+  onCreateDraftPo: (supplierId: string, lines: DraftPoLineSeed[]) => void;
+}
+
+export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDraftPo }) => {
+  const { state, visibleProducts, can } = useInventoryStore();
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  const recommendations = useMemo(
+    () =>
+      computeReplenishmentRecommendations(
+        visibleProducts,
+        state.movements,
+        state.suppliers,
+        state.purchaseOrders
+      ),
+    [visibleProducts, state.movements, state.suppliers, state.purchaseOrders]
+  );
+
+  const toggleSelect = (productId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(productId) ? prev.filter((id) => id !== productId) : [...prev, productId]
+    );
+  };
+
+  const handleDraftForSupplier = (supplierId: string) => {
+    const items = recommendations.filter((r) => r.supplierId === supplierId);
+    if (items.length === 0) return;
+    const productMap = new Map(state.products.map((p) => [p.id, p]));
+    onCreateDraftPo(
+      supplierId,
+      items.map((r) => ({
+        productId: r.productId,
+        orderedQty: r.recommendedOrderQty,
+        unitCostCad: productMap.get(r.productId)?.purchaseCostCad ?? 0,
+      }))
+    );
+  };
+
+  const handleDraftSelected = () => {
+    const chosen = recommendations.filter((r) => selectedIds.includes(r.productId));
+    if (chosen.length === 0) return;
+    const firstSupplierId = chosen[0].supplierId;
+    const matchingSupplier = chosen.filter((r) => r.supplierId === firstSupplierId);
+    const productMap = new Map(state.products.map((p) => [p.id, p]));
+    onCreateDraftPo(
+      firstSupplierId,
+      matchingSupplier.map((r) => ({
+        productId: r.productId,
+        orderedQty: r.recommendedOrderQty,
+        unitCostCad: productMap.get(r.productId)?.purchaseCostCad ?? 0,
+      }))
+    );
+  };
+
+  const totalRecommendedSpend = recommendations.reduce(
+    (s, r) => s + r.estimatedLineCostCad,
+    0
+  );
+
+  const supplierGroups = useMemo(() => {
+    const map = new Map<string, { supplierName: string; count: number; totalCad: number }>();
+    for (const r of recommendations) {
+      const prev = map.get(r.supplierId) ?? {
+        supplierName: r.supplierName,
+        count: 0,
+        totalCad: 0,
+      };
+      map.set(r.supplierId, {
+        supplierName: r.supplierName,
+        count: prev.count + 1,
+        totalCad: prev.totalCad + r.estimatedLineCostCad,
+      });
+    }
+    return Array.from(map.entries());
+  }, [recommendations]);
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-display font-semibold text-slate-100">
+            Replenishment Intelligence
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Suggested order quantities derived from available stock, open POs, safety thresholds, and supplier lead times.
+          </p>
+        </div>
+
+        {selectedIds.length > 0 && (
+          <button
+            type="button"
+            onClick={handleDraftSelected}
+            disabled={!can('CREATE_PO')}
+            className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            Draft PO from Selected ({selectedIds.length})
+          </button>
+        )}
+      </div>
+
+      {/* Human-Approval Safeguard Banner */}
+      <div className="bg-[#12161E] border border-[#222936] rounded-lg px-4 py-3 flex items-center justify-between gap-4 text-xs">
+        <div className="flex items-center gap-2.5 text-slate-300">
+          <ShieldCheck className="w-4 h-4 text-cyan-400 shrink-0" />
+          <span>
+            Purchasing control rule: Recommendations create <strong>Draft Purchase Orders</strong>{' '}
+            only. Orders are never placed or charged automatically without human manager approval.
+          </span>
+        </div>
+        <span className="font-mono tabular-nums text-cyan-300 shrink-0">
+          Est. Total: {formatCad(totalRecommendedSpend)} CAD
+        </span>
+      </div>
+
+      {/* Supplier Quick-Draft Strip */}
+      {supplierGroups.length > 0 && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {supplierGroups.map(([supId, info]) => (
+            <div
+              key={supId}
+              className="bg-[#12161E] border border-[#222936] rounded-lg p-4 flex items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-100 truncate">
+                  {info.supplierName}
+                </div>
+                <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                  {info.count} SKU(s) · {formatCad(info.totalCad)} CAD
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDraftForSupplier(supId)}
+                disabled={!can('CREATE_PO')}
+                className="px-3 py-1.5 rounded text-xs font-semibold bg-[#18202C] border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              >
+                Draft PO
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Recommendations Table */}
+      <div className="bg-[#12161E] border border-[#222936] rounded-lg overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-[#171C26] border-b border-[#222936] text-[11px] font-medium text-slate-400">
+                <th className="py-3 px-4 w-8">Select</th>
+                <th className="py-3 px-3">SKU / Part</th>
+                <th className="py-3 px-3">Urgency</th>
+                <th className="py-3 px-3 text-right">Avail / On Order</th>
+                <th className="py-3 px-3 text-right">ROP / Max</th>
+                <th className="py-3 px-3 text-right">Rec. Qty</th>
+                <th className="py-3 px-3 text-right">Est. Cost (CAD)</th>
+                <th className="py-3 px-3">Supplier / Lead</th>
+                <th className="py-3 px-4">Why Recommended</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1E2532]">
+              {recommendations.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-12 text-center text-slate-400">
+                    All active SKUs are currently above their reorder points and safety-stock lead-time runway.
+                  </td>
+                </tr>
+              ) : (
+                recommendations.map((r) => (
+                  <tr key={r.productId} className="hover:bg-[#171C26]">
+                    <td className="py-3 px-4">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(r.productId)}
+                        onChange={() => toggleSelect(r.productId)}
+                        aria-label={`Select ${r.sku}`}
+                        className="rounded border-slate-600 bg-[#0B0E13]"
+                      />
+                    </td>
+                    <td className="py-3 px-3">
+                      <div className="font-mono text-[11px] text-cyan-400">{r.sku}</div>
+                      <div className="text-slate-100 font-medium line-clamp-1 max-w-[200px]">
+                        {r.productName}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 whitespace-nowrap">
+                      <span
+                        className={`font-semibold ${
+                          r.urgency === 'Critical'
+                            ? 'text-rose-400'
+                            : r.urgency === 'Recommended'
+                            ? 'text-amber-400'
+                            : 'text-cyan-400'
+                        }`}
+                      >
+                        {r.urgency}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                      {r.availableQuantity} /{' '}
+                      <span className="text-cyan-300">{r.quantityOnOrder}</span>
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                      {r.reorderPoint} / {r.maxStockLevel}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-cyan-300">
+                      {r.recommendedOrderQty}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
+                      {formatCad(r.estimatedLineCostCad)}
+                    </td>
+                    <td className="py-3 px-3 text-slate-300">
+                      <div className="truncate max-w-[160px]">{r.supplierName}</div>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        {r.leadTimeDays}d lead
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-[11px] text-slate-400 max-w-[280px]">
+                      {r.rationale}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};

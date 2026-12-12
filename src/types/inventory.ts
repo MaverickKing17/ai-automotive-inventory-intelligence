@@ -1,0 +1,321 @@
+export type NavSection =
+  | 'overview'
+  | 'inventory'
+  | 'movements'
+  | 'intelligence'
+  | 'forecasting'
+  | 'replenishment'
+  | 'purchase_orders'
+  | 'suppliers'
+  | 'reports'
+  | 'settings';
+
+export type UserRole = 'Owner' | 'Service Manager' | 'Parts Manager' | 'Inventory Clerk';
+
+export type MeasurementSystem = 'metric' | 'imperial';
+
+export type CanadianProvince =
+  | 'ON'
+  | 'BC'
+  | 'AB'
+  | 'QC'
+  | 'MB'
+  | 'SK'
+  | 'NS'
+  | 'NB'
+  | 'NL'
+  | 'PE'
+  | 'NT'
+  | 'NU'
+  | 'YT';
+
+export interface TaxConfig {
+  province: CanadianProvince;
+  label: string;
+  gstRate: number;
+  pstRate: number;
+  hstRate: number;
+  qstRate: number;
+  totalRate: number;
+}
+
+export type PartCategory =
+  | 'Filters'
+  | 'Brake Pads'
+  | 'Brake Rotors'
+  | 'Spark Plugs'
+  | 'Engine Oil'
+  | 'Batteries'
+  | 'Belts'
+  | 'Fluids'
+  | 'Wipers'
+  | 'Replacement Components';
+
+export type ProductStatus = 'Active' | 'Low Stock' | 'Out of Stock' | 'Discontinued' | 'Archived';
+
+export type UnitOfMeasure =
+  | 'Each'
+  | 'Set'
+  | 'Pair'
+  | 'Litre'
+  | 'Quart'
+  | 'Jug (3.78L)'
+  | 'Drum (205L)'
+  | 'Box';
+
+export interface ShopLocation {
+  id: string;
+  shopId: string;
+  name: string;
+  code: string;
+  address: string;
+  city: string;
+  province: CanadianProvince;
+  postalCode: string;
+  isPrimary: boolean;
+}
+
+export interface ShopSettings {
+  shopId: string;
+  shopName: string;
+  legalName: string;
+  address: string;
+  city: string;
+  province: CanadianProvince;
+  postalCode: string;
+  phone: string;
+  currency: 'CAD';
+  measurementSystem: MeasurementSystem;
+  timezone: string;
+  dateFormat: 'YYYY-MM-DD' | 'MMM D, YYYY';
+  taxConfig: TaxConfig;
+  isDemoDataset: boolean;
+}
+
+export interface ShopUser {
+  id: string;
+  shopId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  locationId: string;
+}
+
+export interface Supplier {
+  id: string;
+  shopId: string;
+  name: string;
+  accountNumber: string;
+  contactName: string;
+  phone: string;
+  email: string;
+  address: string;
+  city: string;
+  province: CanadianProvince;
+  postalCode: string;
+  leadTimeDays: number;
+  paymentTerms: string;
+  minimumOrderCad: number;
+  isActive: boolean;
+  isDemoData: boolean;
+}
+
+export interface Product {
+  id: string;
+  shopId: string;
+  locationId: string;
+  name: string;
+  sku: string;
+  manufacturerPartNumber: string;
+  brand: string;
+  category: PartCategory;
+  description: string;
+  compatibleVehicles: string;
+  unitOfMeasure: UnitOfMeasure;
+  metricEquivalent?: string;
+  imperialEquivalent?: string;
+  quantityOnHand: number;
+  reservedQuantity: number;
+  minStockThreshold: number;
+  reorderPoint: number;
+  safetyStockLevel: number;
+  maxStockLevel: number;
+  supplierId: string;
+  purchaseCostCad: number;
+  sellingPriceCad: number;
+  storageLocation: string;
+  status: 'Active' | 'Archived';
+  createdAt: string;
+  updatedAt: string;
+  isDemoData: boolean;
+}
+
+export type StockMovementType =
+  | 'PURCHASE_RECEIVED'
+  | 'REPAIR_CONSUMED'
+  | 'SUPPLIER_RETURN'
+  | 'CUSTOMER_RETURN'
+  | 'INVENTORY_TRANSFER'
+  | 'STOCK_ADJUSTMENT'
+  | 'DAMAGED_WRITEOFF';
+
+export interface StockMovement {
+  id: string;
+  shopId: string;
+  locationId: string;
+  productId: string;
+  sku: string;
+  productName: string;
+  type: StockMovementType;
+  quantityDelta: number;
+  absoluteQuantity: number;
+  previousOnHand: number;
+  newOnHand: number;
+  unitCostCad: number;
+  occurredAt: string;
+  userId: string;
+  userName: string;
+  reason: string;
+  referenceType?: 'PO' | 'REPAIR_ORDER' | 'TRANSFER' | 'CYCLE_COUNT' | 'NONE';
+  referenceCode?: string;
+  destinationLocation?: string;
+  isDemoData: boolean;
+}
+
+export type PurchaseOrderStatus =
+  | 'Draft'
+  | 'Approved'
+  | 'Ordered'
+  | 'Partially Received'
+  | 'Received'
+  | 'Cancelled';
+
+export interface PurchaseOrderLine {
+  id: string;
+  productId: string;
+  sku: string;
+  productName: string;
+  orderedQty: number;
+  receivedQty: number;
+  unitCostCad: number;
+}
+
+export interface PurchaseOrder {
+  id: string;
+  shopId: string;
+  locationId: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName: string;
+  status: PurchaseOrderStatus;
+  createdAt: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  orderedAt?: string;
+  expectedDeliveryDate: string;
+  receivedAt?: string;
+  notes: string;
+  taxRate: number;
+  lines: PurchaseOrderLine[];
+  createdBy: string;
+  source: 'Manual' | 'Replenishment Recommendation';
+  isDemoData: boolean;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  shopId: string;
+  timestamp: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  action: string;
+  entityType: 'PRODUCT' | 'MOVEMENT' | 'PURCHASE_ORDER' | 'SUPPLIER' | 'SETTINGS' | 'IMPORT';
+  entityId: string;
+  summary: string;
+}
+
+export type StockHealthStatus = 'Out of Stock' | 'Low Stock' | 'Healthy' | 'Excess Stock' | 'Archived';
+
+export type ForecastConfidence = 'High' | 'Medium' | 'Preliminary' | 'Unavailable';
+
+export interface ProductForecast {
+  productId: string;
+  sku: string;
+  productName: string;
+  category: PartCategory;
+  availableQuantity: number;
+  quantityOnOrder: number;
+  observationDays: number;
+  consumptionEvents: number;
+  totalConsumedInWindow: number;
+  averageDailyUsage: number;
+  averageMonthlyUsage: number;
+  estimatedDaysRemaining: number | null;
+  projectedStockoutDate: string | null;
+  confidence: ForecastConfidence;
+  dataQualityWarning: string | null;
+  seasonalNote: string | null;
+  lastMovementDate: string | null;
+  daysSinceLastMovement: number | null;
+}
+
+export type IntelligenceInsightSeverity = 'critical' | 'warning' | 'info';
+
+export type IntelligenceCategory =
+  | 'Out of Stock'
+  | 'Low Stock'
+  | 'Excess Inventory'
+  | 'Slow-Moving'
+  | 'Unusual Consumption'
+  | 'Inventory Discrepancy'
+  | 'Obsolescence Risk';
+
+export interface IntelligenceInsight {
+  id: string;
+  category: IntelligenceCategory;
+  severity: IntelligenceInsightSeverity;
+  productId: string;
+  sku: string;
+  productName: string;
+  headline: string;
+  explanation: string;
+  recordedBasis: string;
+  recommendedAction: string;
+  metricValue: string;
+}
+
+export interface ReplenishmentRecommendation {
+  productId: string;
+  sku: string;
+  productName: string;
+  category: PartCategory;
+  supplierId: string;
+  supplierName: string;
+  leadTimeDays: number;
+  availableQuantity: number;
+  quantityOnOrder: number;
+  effectivePosition: number;
+  reorderPoint: number;
+  safetyStockLevel: number;
+  maxStockLevel: number;
+  averageDailyUsage: number;
+  estimatedDaysRemaining: number | null;
+  recommendedOrderQty: number;
+  estimatedLineCostCad: number;
+  urgency: 'Critical' | 'Recommended' | 'Watch';
+  rationale: string;
+}
+
+export interface AppState {
+  settings: ShopSettings;
+  locations: ShopLocation[];
+  users: ShopUser[];
+  activeUserId: string;
+  activeLocationId: string; // 'ALL' or specific locationId
+  suppliers: Supplier[];
+  products: Product[];
+  movements: StockMovement[];
+  purchaseOrders: PurchaseOrder[];
+  auditLogs: AuditLogEntry[];
+}

@@ -1,0 +1,740 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { canPerformAction, PermissionAction } from '../data/canadianConfig';
+import { createDemoState } from '../data/demoData';
+import {
+  applyStockMovement,
+  getAvailableQuantity,
+  getQuantityOnOrder,
+  RecordMovementInput,
+} from '../services/inventoryEngine';
+import {
+  AppState,
+  Product,
+  PurchaseOrder,
+  PurchaseOrderLine,
+  PurchaseOrderStatus,
+  ShopLocation,
+  ShopSettings,
+  ShopUser,
+  Supplier,
+} from '../types/inventory';
+
+const STORAGE_KEY = 'bayledger_prototype_state_v1';
+
+export interface CreateProductInput {
+  name: string;
+  sku: string;
+  manufacturerPartNumber: string;
+  brand: string;
+  category: Product['category'];
+  description: string;
+  compatibleVehicles: string;
+  unitOfMeasure: Product['unitOfMeasure'];
+  metricEquivalent?: string;
+  imperialEquivalent?: string;
+  locationId: string;
+  quantityOnHand: number;
+  reservedQuantity: number;
+  minStockThreshold: number;
+  reorderPoint: number;
+  safetyStockLevel: number;
+  maxStockLevel: number;
+  supplierId: string;
+  purchaseCostCad: number;
+  sellingPriceCad: number;
+  storageLocation: string;
+}
+
+export interface CreatePoInput {
+  supplierId: string;
+  locationId: string;
+  expectedDeliveryDate: string;
+  notes: string;
+  source: PurchaseOrder['source'];
+  lines: { productId: string; orderedQty: number; unitCostCad: number }[];
+}
+
+interface InventoryContextValue {
+  state: AppState;
+  activeUser: ShopUser;
+  visibleProducts: Product[];
+  can: (action: PermissionAction) => boolean;
+  setActiveUser: (userId: string) => void;
+  setActiveLocation: (locationId: string) => void;
+  addProduct: (input: CreateProductInput) => { ok: true; product: Product } | { ok: false; error: string };
+  updateProduct: (id: string, patch: Partial<CreateProductInput> & { status?: Product['status'] }) => { ok: true } | { ok: false; error: string };
+  archiveProduct: (id: string) => { ok: true } | { ok: false; error: string };
+  importProductsBatch: (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => { ok: true; count: number } | { ok: false; error: string };
+  recordMovement: (input: RecordMovementInput) => { ok: true } | { ok: false; error: string };
+  createPurchaseOrder: (input: CreatePoInput) => { ok: true; po: PurchaseOrder } | { ok: false; error: string };
+  transitionPoStatus: (poId: string, nextStatus: PurchaseOrderStatus) => { ok: true } | { ok: false; error: string };
+  receivePoQuantities: (poId: string, receivedByLine: Record<string, number>) => { ok: true } | { ok: false; error: string };
+  addOrUpdateSupplier: (supplier: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => { ok: true } | { ok: false; error: string };
+  updateSettings: (patch: Partial<ShopSettings>) => { ok: true } | { ok: false; error: string };
+  addLocation: (loc: Omit<ShopLocation, 'id' | 'shopId'>) => { ok: true } | { ok: false; error: string };
+  resetDemoData: () => void;
+  getOnOrderQty: (productId: string) => number;
+  getAvailableQty: (product: Product) => number;
+}
+
+const InventoryContext = createContext<InventoryContextValue | null>(null);
+
+function loadInitialState(): AppState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as AppState;
+      if (parsed && Array.isArray(parsed.products) && parsed.settings?.shopId) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fall back cleanly to deterministic demo dataset
+  }
+  return createDemoState();
+}
+
+export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [state, setState] = useState<AppState>(loadInitialState);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Ignore quota errors in restricted storage environments
+    }
+  }, [state]);
+
+  const activeUser = useMemo(
+    () => state.users.find((u) => u.id === state.activeUserId) ?? state.users[0],
+    [state.users, state.activeUserId]
+  );
+
+  const visibleProducts = useMemo(() => {
+    if (state.activeLocationId === 'ALL') return state.products;
+    return state.products.filter((p) => p.locationId === state.activeLocationId);
+  }, [state.products, state.activeLocationId]);
+
+  const can = useCallback(
+    (action: PermissionAction) => canPerformAction(activeUser.role, action),
+    [activeUser.role]
+  );
+
+  const setActiveUser = useCallback((userId: string) => {
+    setState((prev) => ({ ...prev, activeUserId: userId }));
+  }, []);
+
+  const setActiveLocation = useCallback((locationId: string) => {
+    setState((prev) => ({ ...prev, activeLocationId: locationId }));
+  }, []);
+
+  const addProduct = useCallback(
+    (input: CreateProductInput) => {
+      if (!can('EDIT_PRODUCT')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot create inventory SKUs.` };
+      }
+      const skuTrimmed = input.sku.trim().toUpperCase();
+      if (!skuTrimmed || !input.name.trim()) {
+        return { ok: false as const, error: 'Product name and SKU are required.' };
+      }
+      if (state.products.some((p) => p.sku.toUpperCase() === skuTrimmed)) {
+        return { ok: false as const, error: `SKU "${skuTrimmed}" already exists in the ledger.` };
+      }
+      if (input.quantityOnHand < 0 || input.purchaseCostCad < 0) {
+        return { ok: false as const, error: 'Quantities and CAD cost cannot be negative.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const newProduct: Product = {
+        ...input,
+        id: `prd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        shopId: state.settings.shopId,
+        sku: skuTrimmed,
+        name: input.name.trim(),
+        status: 'Active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        isDemoData: state.settings.isDemoDataset,
+      };
+
+      const auditEntry = {
+        id: `aud-${Date.now()}`,
+        shopId: state.settings.shopId,
+        timestamp: nowIso,
+        userId: activeUser.id,
+        userName: activeUser.name,
+        userRole: activeUser.role,
+        action: 'CREATE_PRODUCT',
+        entityType: 'PRODUCT' as const,
+        entityId: newProduct.id,
+        summary: `Added SKU ${newProduct.sku} (${newProduct.name}) with ${newProduct.quantityOnHand} on hand`,
+      };
+
+      const initialMovements =
+        newProduct.quantityOnHand > 0
+          ? [
+              {
+                id: `mov-${Date.now()}-init`,
+                shopId: state.settings.shopId,
+                locationId: newProduct.locationId,
+                productId: newProduct.id,
+                sku: newProduct.sku,
+                productName: newProduct.name,
+                type: 'STOCK_ADJUSTMENT' as const,
+                quantityDelta: newProduct.quantityOnHand,
+                absoluteQuantity: newProduct.quantityOnHand,
+                previousOnHand: 0,
+                newOnHand: newProduct.quantityOnHand,
+                unitCostCad: newProduct.purchaseCostCad,
+                occurredAt: nowIso,
+                userId: activeUser.id,
+                userName: activeUser.name,
+                reason: 'Initial SKU opening physical count',
+                referenceType: 'CYCLE_COUNT' as const,
+                referenceCode: 'OPENING-COUNT',
+                isDemoData: state.settings.isDemoDataset,
+              },
+            ]
+          : [];
+
+      setState((prev) => ({
+        ...prev,
+        products: [newProduct, ...prev.products],
+        movements: [...initialMovements, ...prev.movements],
+        auditLogs: [auditEntry, ...prev.auditLogs],
+      }));
+
+      return { ok: true as const, product: newProduct };
+    },
+    [activeUser, can, state.products, state.settings.isDemoDataset, state.settings.shopId]
+  );
+
+  const updateProduct = useCallback(
+    (id: string, patch: Partial<CreateProductInput> & { status?: Product['status'] }) => {
+      if (!can('EDIT_PRODUCT')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot edit product records.` };
+      }
+      const existing = state.products.find((p) => p.id === id);
+      if (!existing) return { ok: false as const, error: 'Product not found.' };
+
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        products: prev.products.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                ...patch,
+                // Ledger integrity: never silently overwrite quantityOnHand via generic edit
+                quantityOnHand: p.quantityOnHand,
+                updatedAt: nowIso,
+              }
+            : p
+        ),
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'UPDATE_PRODUCT',
+            entityType: 'PRODUCT',
+            entityId: id,
+            summary: `Updated metadata/thresholds for ${existing.sku}`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      return { ok: true as const };
+    },
+    [activeUser, can, state.products]
+  );
+
+  const archiveProduct = useCallback(
+    (id: string) => {
+      if (!can('ARCHIVE_PRODUCT')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot archive products.` };
+      }
+      const existing = state.products.find((p) => p.id === id);
+      if (!existing) return { ok: false as const, error: 'Product not found.' };
+
+      const nextStatus = existing.status === 'Archived' ? 'Active' : 'Archived';
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        products: prev.products.map((p) =>
+          p.id === id ? { ...p, status: nextStatus, updatedAt: nowIso } : p
+        ),
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: nextStatus === 'Archived' ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
+            entityType: 'PRODUCT',
+            entityId: id,
+            summary: `${nextStatus === 'Archived' ? 'Archived' : 'Restored'} SKU ${existing.sku}`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      return { ok: true as const };
+    },
+    [activeUser, can, state.products]
+  );
+
+  const importProductsBatch = useCallback(
+    (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => {
+      if (!can('IMPORT_CSV')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot import CSV inventories.` };
+      }
+      const nowIso = new Date().toISOString();
+      const existingSkus = new Set(state.products.map((p) => p.sku.toUpperCase()));
+      const newProducts: Product[] = [];
+
+      for (const item of items) {
+        const sku = item.sku.toUpperCase();
+        if (existingSkus.has(sku)) continue;
+        existingSkus.add(sku);
+        newProducts.push({
+          ...item,
+          id: `prd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          sku,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+
+      setState((prev) => ({
+        ...prev,
+        products: [...newProducts, ...prev.products],
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'CSV_IMPORT',
+            entityType: 'IMPORT',
+            entityId: `csv-${Date.now()}`,
+            summary: `Imported ${newProducts.length} new SKU(s) via CSV`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+
+      return { ok: true as const, count: newProducts.length };
+    },
+    [activeUser, can, state.products]
+  );
+
+  const recordMovement = useCallback(
+    (input: RecordMovementInput) => {
+      if (!can('RECORD_MOVEMENT')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot record stock movements.` };
+      }
+      if (
+        (input.type === 'STOCK_ADJUSTMENT' || input.type === 'DAMAGED_WRITEOFF') &&
+        !can('ADJUST_STOCK')
+      ) {
+        return {
+          ok: false as const,
+          error: `Role "${activeUser.role}" requires manager approval to post adjustments or write-offs.`,
+        };
+      }
+
+      const result = applyStockMovement(state, input);
+      if ('error' in result) {
+        return { ok: false as const, error: result.error };
+      }
+      setState(result.nextState);
+      return { ok: true as const };
+    },
+    [activeUser.role, can, state]
+  );
+
+  const createPurchaseOrder = useCallback(
+    (input: CreatePoInput) => {
+      if (!can('CREATE_PO')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot create purchase orders.` };
+      }
+      const supplier = state.suppliers.find((s) => s.id === input.supplierId);
+      if (!supplier) {
+        return { ok: false as const, error: 'Please select a valid supplier.' };
+      }
+      if (input.lines.length === 0) {
+        return { ok: false as const, error: 'Purchase order must include at least one line item.' };
+      }
+
+      const lines: PurchaseOrderLine[] = [];
+      for (const l of input.lines) {
+        const prod = state.products.find((p) => p.id === l.productId);
+        if (!prod || l.orderedQty <= 0) continue;
+        lines.push({
+          id: `pol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          productId: prod.id,
+          sku: prod.sku,
+          productName: prod.name,
+          orderedQty: Math.round(l.orderedQty),
+          receivedQty: 0,
+          unitCostCad: l.unitCostCad,
+        });
+      }
+      if (lines.length === 0) {
+        return { ok: false as const, error: 'No valid line items with quantity > 0.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextNum = 107 + state.purchaseOrders.length;
+      const po: PurchaseOrder = {
+        id: `po-${Date.now()}`,
+        shopId: state.settings.shopId,
+        locationId: input.locationId,
+        poNumber: `PO-2026-${nextNum}`,
+        supplierId: supplier.id,
+        supplierName: supplier.name,
+        status: 'Draft',
+        createdAt: nowIso,
+        expectedDeliveryDate: input.expectedDeliveryDate,
+        notes: input.notes.trim(),
+        taxRate: state.settings.taxConfig.totalRate,
+        lines,
+        createdBy: activeUser.name,
+        source: input.source,
+        isDemoData: state.settings.isDemoDataset,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        purchaseOrders: [po, ...prev.purchaseOrders],
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'CREATE_PO_DRAFT',
+            entityType: 'PURCHASE_ORDER',
+            entityId: po.id,
+            summary: `Created Draft ${po.poNumber} for ${supplier.name} (${lines.length} line items)`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+
+      return { ok: true as const, po };
+    },
+    [activeUser, can, state.products, state.purchaseOrders.length, state.settings, state.suppliers]
+  );
+
+  const transitionPoStatus = useCallback(
+    (poId: string, nextStatus: PurchaseOrderStatus) => {
+      if ((nextStatus === 'Approved' || nextStatus === 'Ordered' || nextStatus === 'Cancelled') && !can('APPROVE_PO')) {
+        return {
+          ok: false as const,
+          error: `Role "${activeUser.role}" cannot approve or submit purchase orders.`,
+        };
+      }
+      const existing = state.purchaseOrders.find((p) => p.id === poId);
+      if (!existing) return { ok: false as const, error: 'Purchase order not found.' };
+
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        purchaseOrders: prev.purchaseOrders.map((p) => {
+          if (p.id !== poId) return p;
+          return {
+            ...p,
+            status: nextStatus,
+            approvedAt: nextStatus === 'Approved' ? nowIso : p.approvedAt,
+            approvedBy: nextStatus === 'Approved' ? activeUser.name : p.approvedBy,
+            orderedAt: nextStatus === 'Ordered' ? nowIso : p.orderedAt,
+          };
+        }),
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: `PO_STATUS_${nextStatus.toUpperCase()}`,
+            entityType: 'PURCHASE_ORDER',
+            entityId: poId,
+            summary: `Updated ${existing.poNumber} status: ${existing.status} → ${nextStatus}`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+
+      return { ok: true as const };
+    },
+    [activeUser, can, state.purchaseOrders]
+  );
+
+  const receivePoQuantities = useCallback(
+    (poId: string, receivedByLine: Record<string, number>) => {
+      if (!can('RECEIVE_PO')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot receive shipments.` };
+      }
+      const existingPo = state.purchaseOrders.find((p) => p.id === poId);
+      if (!existingPo) return { ok: false as const, error: 'Purchase order not found.' };
+
+      let workingState = state;
+      let totalReceivedNow = 0;
+
+      const updatedLines = existingPo.lines.map((line) => {
+        const qtyNow = Math.max(0, Math.round(receivedByLine[line.id] ?? 0));
+        const remaining = Math.max(0, line.orderedQty - line.receivedQty);
+        const applied = Math.min(qtyNow, remaining);
+        if (applied > 0) {
+          totalReceivedNow += applied;
+          const moveRes = applyStockMovement(workingState, {
+            productId: line.productId,
+            type: 'PURCHASE_RECEIVED',
+            quantity: applied,
+            reason: `Received against ${existingPo.poNumber} from ${existingPo.supplierName}`,
+            referenceType: 'PO',
+            referenceCode: existingPo.poNumber,
+            locationId: existingPo.locationId,
+          });
+          if ('nextState' in moveRes) {
+            workingState = moveRes.nextState;
+          }
+        }
+        return {
+          ...line,
+          receivedQty: line.receivedQty + applied,
+        };
+      });
+
+      if (totalReceivedNow === 0) {
+        return { ok: false as const, error: 'Enter at least 1 unit to receive.' };
+      }
+
+      const allReceived = updatedLines.every((l) => l.receivedQty >= l.orderedQty);
+      const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
+      const nowIso = new Date().toISOString();
+
+      setState({
+        ...workingState,
+        purchaseOrders: workingState.purchaseOrders.map((p) =>
+          p.id === poId
+            ? {
+                ...p,
+                lines: updatedLines,
+                status: nextStatus,
+                receivedAt: allReceived ? nowIso : p.receivedAt,
+              }
+            : p
+        ),
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}-rcv`,
+            shopId: workingState.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'RECEIVE_PO',
+            entityType: 'PURCHASE_ORDER',
+            entityId: poId,
+            summary: `Received ${totalReceivedNow} unit(s) on ${existingPo.poNumber} (${nextStatus})`,
+          },
+          ...workingState.auditLogs,
+        ],
+      });
+
+      return { ok: true as const };
+    },
+    [activeUser, can, state]
+  );
+
+  const addOrUpdateSupplier = useCallback(
+    (supplierInput: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => {
+      if (!can('EDIT_SUPPLIER')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot edit suppliers.` };
+      }
+      const nowIso = new Date().toISOString();
+      if (supplierInput.id) {
+        setState((prev) => ({
+          ...prev,
+          suppliers: prev.suppliers.map((s) =>
+            s.id === supplierInput.id ? { ...s, ...supplierInput } : s
+          ),
+          auditLogs: [
+            {
+              id: `aud-${Date.now()}`,
+              shopId: prev.settings.shopId,
+              timestamp: nowIso,
+              userId: activeUser.id,
+              userName: activeUser.name,
+              userRole: activeUser.role,
+              action: 'UPDATE_SUPPLIER',
+              entityType: 'SUPPLIER',
+              entityId: supplierInput.id!,
+              summary: `Updated supplier ${supplierInput.name}`,
+            },
+            ...prev.auditLogs,
+          ],
+        }));
+      } else {
+        const newSup: Supplier = {
+          ...supplierInput,
+          id: `sup-${Date.now()}`,
+          shopId: state.settings.shopId,
+          isDemoData: state.settings.isDemoDataset,
+        };
+        setState((prev) => ({
+          ...prev,
+          suppliers: [newSup, ...prev.suppliers],
+          auditLogs: [
+            {
+              id: `aud-${Date.now()}`,
+              shopId: prev.settings.shopId,
+              timestamp: nowIso,
+              userId: activeUser.id,
+              userName: activeUser.name,
+              userRole: activeUser.role,
+              action: 'CREATE_SUPPLIER',
+              entityType: 'SUPPLIER',
+              entityId: newSup.id,
+              summary: `Added supplier ${newSup.name}`,
+            },
+            ...prev.auditLogs,
+          ],
+        }));
+      }
+      return { ok: true as const };
+    },
+    [activeUser, can, state.settings.isDemoDataset, state.settings.shopId]
+  );
+
+  const updateSettings = useCallback(
+    (patch: Partial<ShopSettings>) => {
+      if (!can('EDIT_SETTINGS')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot modify shop configuration.` };
+      }
+      const nowIso = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, ...patch },
+        auditLogs: [
+          {
+            id: `aud-${Date.now()}`,
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'UPDATE_SETTINGS',
+            entityType: 'SETTINGS',
+            entityId: prev.settings.shopId,
+            summary: 'Updated Canadian shop configuration / tax / units settings',
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      return { ok: true as const };
+    },
+    [activeUser, can]
+  );
+
+  const addLocation = useCallback(
+    (loc: Omit<ShopLocation, 'id' | 'shopId'>) => {
+      if (!can('EDIT_SETTINGS')) {
+        return { ok: false as const, error: `Role "${activeUser.role}" cannot add shop locations.` };
+      }
+      const newLoc: ShopLocation = {
+        ...loc,
+        id: `loc-${Date.now()}`,
+        shopId: state.settings.shopId,
+      };
+      setState((prev) => ({
+        ...prev,
+        locations: [...prev.locations, newLoc],
+      }));
+      return { ok: true as const };
+    },
+    [activeUser.role, can, state.settings.shopId]
+  );
+
+  const resetDemoData = useCallback(() => {
+    const fresh = createDemoState();
+    setState(fresh);
+  }, []);
+
+  const getOnOrderQty = useCallback(
+    (productId: string) => getQuantityOnOrder(productId, state.purchaseOrders),
+    [state.purchaseOrders]
+  );
+
+  const getAvailableQty = useCallback((product: Product) => getAvailableQuantity(product), []);
+
+  const value = useMemo<InventoryContextValue>(
+    () => ({
+      state,
+      activeUser,
+      visibleProducts,
+      can,
+      setActiveUser,
+      setActiveLocation,
+      addProduct,
+      updateProduct,
+      archiveProduct,
+      importProductsBatch,
+      recordMovement,
+      createPurchaseOrder,
+      transitionPoStatus,
+      receivePoQuantities,
+      addOrUpdateSupplier,
+      updateSettings,
+      addLocation,
+      resetDemoData,
+      getOnOrderQty,
+      getAvailableQty,
+    }),
+    [
+      state,
+      activeUser,
+      visibleProducts,
+      can,
+      setActiveUser,
+      setActiveLocation,
+      addProduct,
+      updateProduct,
+      archiveProduct,
+      importProductsBatch,
+      recordMovement,
+      createPurchaseOrder,
+      transitionPoStatus,
+      receivePoQuantities,
+      addOrUpdateSupplier,
+      updateSettings,
+      addLocation,
+      resetDemoData,
+      getOnOrderQty,
+      getAvailableQty,
+    ]
+  );
+
+  return <InventoryContext.Provider value={value}>{children}</InventoryContext.Provider>;
+};
+
+export function useInventoryStore(): InventoryContextValue {
+  const ctx = useContext(InventoryContext);
+  if (!ctx) {
+    throw new Error('useInventoryStore must be used inside InventoryProvider');
+  }
+  return ctx;
+}

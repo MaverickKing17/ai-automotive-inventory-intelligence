@@ -1,0 +1,6 @@
+{
+  "name": "BayLedger — AI Automotive Inventory Intelligence",
+  "description": "Physical automotive parts inventory intelligence, deterministic stock ledger, demand forecasting, and replenishment control for Canadian independent repair shops.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
