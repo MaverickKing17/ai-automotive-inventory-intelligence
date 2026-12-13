@@ -225,6 +225,67 @@ export function computeForecasts(
 
       const isReliable = confidence === 'High' || confidence === 'Medium';
 
+      const todayIso = new Date(now).toISOString().slice(0, 10);
+      const toDayIdx = (isoDate: string) =>
+        Math.floor(Date.parse(`${isoDate}T00:00:00Z`) / MS_PER_DAY);
+      const fromDayIdx = (dayIdx: number) =>
+        new Date(dayIdx * MS_PER_DAY).toISOString().slice(0, 10);
+      const todayIdx = toDayIdx(todayIso);
+
+      const arrivalByDay = new Map<number, { dayOffset: number; etaDate: string; qty: number }>();
+      let overdueInboundAtRisk = false;
+      let overdueInboundQty = 0;
+      let overdueInboundEtaDate: string | null = null;
+
+      if (quantityOnOrder > 0) {
+        for (const po of purchaseOrders) {
+          if (po.status !== 'Ordered' && po.status !== 'Partially Received') continue;
+          const remainingQty = po.lines
+            .filter((l) => l.productId === product.id)
+            .reduce((sum, l) => sum + Math.max(0, l.orderedQty - l.receivedQty), 0);
+          if (remainingQty <= 0) continue;
+
+          const datePart = po.expectedDeliveryDate?.slice(0, 10);
+          if (!datePart || Number.isNaN(Date.parse(`${datePart}T00:00:00Z`))) {
+            overdueInboundAtRisk = true;
+            overdueInboundQty += remainingQty;
+            continue;
+          }
+
+          const etaIdx = toDayIdx(datePart);
+          const offsetDays = etaIdx - todayIdx;
+
+          if (offsetDays < 0) {
+            if (po.status === 'Partially Received') {
+              // Overdue ETA on Partially Received PO lands today (day 0)
+              const prev = arrivalByDay.get(0);
+              arrivalByDay.set(0, {
+                dayOffset: 0,
+                etaDate: todayIso,
+                qty: (prev?.qty ?? 0) + remainingQty,
+              });
+            } else {
+              // Overdue ETA on Ordered PO is at-risk and excluded from covering arrivals
+              overdueInboundAtRisk = true;
+              overdueInboundQty += remainingQty;
+              if (overdueInboundEtaDate === null || datePart < overdueInboundEtaDate) {
+                overdueInboundEtaDate = datePart;
+              }
+            }
+          } else {
+            const prev = arrivalByDay.get(offsetDays);
+            arrivalByDay.set(offsetDays, {
+              dayOffset: offsetDays,
+              etaDate: datePart,
+              qty: (prev?.qty ?? 0) + remainingQty,
+            });
+          }
+        }
+      }
+
+      const arrivals = Array.from(arrivalByDay.values()).sort((a, b) => a.dayOffset - b.dayOffset);
+      const coveringInboundQty = arrivals.reduce((s, a) => s + a.qty, 0);
+
       const estimatedDaysRemaining =
         isReliable && averageDailyUsage > 0
           ? Math.round((availableQuantity / averageDailyUsage) * 10) / 10
@@ -232,41 +293,85 @@ export function computeForecasts(
 
       const inboundAdjustedDaysRemaining =
         isReliable && averageDailyUsage > 0
-          ? Math.round(((availableQuantity + quantityOnOrder) / averageDailyUsage) * 10) / 10
+          ? Math.round(
+              ((availableQuantity + coveringInboundQty) / averageDailyUsage) * 10
+            ) / 10
           : null;
-
-      let earliestInboundEtaDate: string | null = null;
-      if (quantityOnOrder > 0) {
-        for (const po of purchaseOrders) {
-          if (po.status !== 'Ordered' && po.status !== 'Partially Received') continue;
-          const hasRemaining = po.lines.some(
-            (l) => l.productId === product.id && l.orderedQty - l.receivedQty > 0
-          );
-          if (!hasRemaining) continue;
-          const datePart = po.expectedDeliveryDate?.slice(0, 10);
-          if (!datePart || Number.isNaN(new Date(datePart).getTime())) continue;
-          if (earliestInboundEtaDate === null || datePart < earliestInboundEtaDate) {
-            earliestInboundEtaDate = datePart;
-          }
-        }
-      }
 
       const availableStockoutDate =
         estimatedDaysRemaining !== null
-          ? new Date(now + estimatedDaysRemaining * MS_PER_DAY).toISOString().slice(0, 10)
+          ? fromDayIdx(todayIdx + Math.round(estimatedDaysRemaining))
           : null;
 
-      const coveredByInboundStock =
-        isReliable &&
-        quantityOnOrder > 0 &&
-        earliestInboundEtaDate !== null &&
-        availableStockoutDate !== null &&
-        earliestInboundEtaDate <= availableStockoutDate;
+      let coveredByInboundStock = false;
+      let interimStockoutDate: string | null = null;
+      let interimStockoutDays: number | null = null;
+      let nextResolvingArrivalDate: string | null = null;
+      let nextResolvingArrivalQty: number | null = null;
+      let projectedStockoutDate: string | null = null;
 
-      const projectedStockoutDate =
-        isReliable && !coveredByInboundStock && inboundAdjustedDaysRemaining !== null
-          ? new Date(now + inboundAdjustedDaysRemaining * MS_PER_DAY).toISOString().slice(0, 10)
-          : null;
+      if (isReliable && averageDailyUsage > 0) {
+        if (arrivals.length === 0) {
+          coveredByInboundStock = false;
+          projectedStockoutDate = availableQuantity <= 0 ? todayIso : availableStockoutDate;
+          if (availableQuantity <= 0 && overdueInboundAtRisk) {
+            interimStockoutDate = todayIso;
+            interimStockoutDays = 0;
+          }
+        } else {
+          const lastArrivalDay = arrivals[arrivals.length - 1].dayOffset;
+          const horizonDay = lastArrivalDay + 7;
+          let stock = availableQuantity;
+          let firstZeroDayExact: number | null = null;
+          let resolvingArrival: { dayOffset: number; etaDate: string; qty: number } | null = null;
+
+          for (let day = 0; day <= horizonDay; day++) {
+            const arr = arrivalByDay.get(day);
+            if (arr) {
+              stock += arr.qty;
+            }
+            if (stock <= 0) {
+              firstZeroDayExact = day;
+              resolvingArrival = arrivals.find((a) => a.dayOffset > day) ?? null;
+              break;
+            }
+            if (day === horizonDay) {
+              // Survived up to last arrival + 7 days with positive remaining stock
+              break;
+            }
+            const nextDayHasArrival = arrivalByDay.has(day + 1);
+            if (stock - averageDailyUsage < 0 || (stock - averageDailyUsage === 0 && !nextDayHasArrival)) {
+              const exactHit = day + stock / averageDailyUsage;
+              firstZeroDayExact = Math.round(exactHit * 10) / 10;
+              resolvingArrival = arrivals.find((a) => a.dayOffset > day) ?? null;
+              break;
+            }
+            stock -= averageDailyUsage;
+          }
+
+          if (firstZeroDayExact === null) {
+            coveredByInboundStock = true;
+            projectedStockoutDate = null;
+          } else {
+            coveredByInboundStock = false;
+            const hitDate = fromDayIdx(todayIdx + Math.round(firstZeroDayExact));
+            if (resolvingArrival !== null) {
+              interimStockoutDate = hitDate;
+              interimStockoutDays = firstZeroDayExact;
+              nextResolvingArrivalDate = resolvingArrival.etaDate;
+              nextResolvingArrivalQty = resolvingArrival.qty;
+              projectedStockoutDate = hitDate;
+            } else {
+              // Stock survives through the last arrival, then runs out within 7 days after it
+              const totalRunout =
+                inboundAdjustedDaysRemaining !== null
+                  ? fromDayIdx(todayIdx + Math.round(inboundAdjustedDaysRemaining))
+                  : hitDate;
+              projectedStockoutDate = totalRunout;
+            }
+          }
+        }
+      }
 
       const dataQualityWarning =
         confidence === 'Unavailable' || confidence === 'Preliminary'
@@ -292,6 +397,13 @@ export function computeForecasts(
         inboundAdjustedDaysRemaining,
         coveredByInboundStock,
         projectedStockoutDate,
+        interimStockoutDate,
+        interimStockoutDays,
+        nextResolvingArrivalDate,
+        nextResolvingArrivalQty,
+        overdueInboundAtRisk,
+        overdueInboundQty,
+        overdueInboundEtaDate,
         confidence,
         dataQualityWarning,
         seasonalNote,

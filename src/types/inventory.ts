@@ -260,6 +260,13 @@ export interface ProductForecast {
   inboundAdjustedDaysRemaining: number | null;
   coveredByInboundStock: boolean;
   projectedStockoutDate: string | null;
+  interimStockoutDate: string | null;
+  interimStockoutDays: number | null;
+  nextResolvingArrivalDate: string | null;
+  nextResolvingArrivalQty: number | null;
+  overdueInboundAtRisk: boolean;
+  overdueInboundQty: number;
+  overdueInboundEtaDate: string | null;
   confidence: ForecastConfidence;
   dataQualityWarning: string | null;
   seasonalNote: string | null;

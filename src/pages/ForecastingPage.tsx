@@ -20,8 +20,10 @@ export const ForecastingPage: React.FC = () => {
     () =>
       computeForecasts(visibleProducts, state.movements, state.purchaseOrders, windowDays).sort(
         (a, b) => {
-          const aDays = a.inboundAdjustedDaysRemaining ?? a.estimatedDaysRemaining;
-          const bDays = b.inboundAdjustedDaysRemaining ?? b.estimatedDaysRemaining;
+          const aDays =
+            a.interimStockoutDays ?? a.inboundAdjustedDaysRemaining ?? a.estimatedDaysRemaining;
+          const bDays =
+            b.interimStockoutDays ?? b.inboundAdjustedDaysRemaining ?? b.estimatedDaysRemaining;
           if (aDays === null && bDays === null) return 0;
           if (aDays === null) return 1;
           if (bDays === null) return -1;
@@ -52,12 +54,15 @@ export const ForecastingPage: React.FC = () => {
     }
   };
 
-  const upcomingShortages = forecasts.filter(
-    (f) =>
+  const upcomingShortages = forecasts.filter((f) => {
+    if (f.confidence === 'Preliminary' || f.confidence === 'Unavailable') return false;
+    if (f.interimStockoutDays !== null && f.interimStockoutDays <= 21) return true;
+    return (
       f.inboundAdjustedDaysRemaining !== null &&
       !f.coveredByInboundStock &&
       f.inboundAdjustedDaysRemaining <= 21
-  ).length;
+    );
+  }).length;
 
   const preliminaryCount = forecasts.filter(
     (f) => f.confidence === 'Preliminary' || f.confidence === 'Unavailable'
@@ -158,7 +163,14 @@ export const ForecastingPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-[#1E2532]">
               {filtered.map((f) => {
-                const effectiveDays = f.inboundAdjustedDaysRemaining ?? f.estimatedDaysRemaining;
+                const effectiveDays =
+                  f.interimStockoutDays ?? f.inboundAdjustedDaysRemaining ?? f.estimatedDaysRemaining;
+                const formatShortEta = (iso: string) =>
+                  new Intl.DateTimeFormat('en-CA', {
+                    month: 'short',
+                    day: 'numeric',
+                    timeZone: 'UTC',
+                  }).format(new Date(`${iso}T00:00:00Z`));
                 return (
                   <tr key={f.productId} className="hover:bg-[#171C26]">
                     <td className="py-3 px-4">
@@ -207,8 +219,22 @@ export const ForecastingPage: React.FC = () => {
                       {f.estimatedDaysRemaining !== null && f.inboundAdjustedDaysRemaining !== null ? (
                         <div>
                           <div>{f.estimatedDaysRemaining}d avail</div>
-                          <div className="text-[11px] font-normal text-cyan-400">
-                            {f.inboundAdjustedDaysRemaining}d w/ inbound
+                          <div
+                            className={`text-[11px] font-normal ${
+                              f.interimStockoutDays !== null
+                                ? 'text-rose-300'
+                                : f.overdueInboundAtRisk
+                                ? 'text-amber-300'
+                                : 'text-cyan-400'
+                            }`}
+                          >
+                            {f.interimStockoutDays !== null
+                              ? f.interimStockoutDays === 0
+                                ? 'Out of stock now'
+                                : `Gap in ${f.interimStockoutDays}d`
+                              : f.overdueInboundAtRisk
+                              ? 'Overdue PO at risk'
+                              : `${f.inboundAdjustedDaysRemaining}d w/ inbound`}
                           </div>
                         </div>
                       ) : (
@@ -221,6 +247,32 @@ export const ForecastingPage: React.FC = () => {
                       ) : f.coveredByInboundStock ? (
                         <span className="font-sans font-medium text-emerald-400">
                           Covered by inbound stock
+                        </span>
+                      ) : f.interimStockoutDate !== null &&
+                        f.nextResolvingArrivalDate !== null &&
+                        f.nextResolvingArrivalQty !== null ? (
+                        <span className="font-sans text-rose-300 font-medium">
+                          {f.interimStockoutDays === 0
+                            ? `Shelf stockout today; ${f.nextResolvingArrivalQty} units due ${formatShortEta(
+                                f.nextResolvingArrivalDate
+                              )}`
+                            : `Shelf stockout ~${formatShortEta(f.interimStockoutDate)}; ${
+                                f.nextResolvingArrivalQty
+                              } units due ${formatShortEta(f.nextResolvingArrivalDate)}`}
+                        </span>
+                      ) : f.overdueInboundAtRisk ? (
+                        <span className="font-sans text-amber-300 font-medium">
+                          {f.availableQuantity <= 0
+                            ? `Shelf stockout today · Overdue PO at risk (${f.overdueInboundQty}u${
+                                f.overdueInboundEtaDate
+                                  ? ` due ${formatShortEta(f.overdueInboundEtaDate)}`
+                                  : ''
+                              })`
+                            : `Overdue PO at risk (${f.overdueInboundQty}u${
+                                f.overdueInboundEtaDate
+                                  ? ` due ${formatShortEta(f.overdueInboundEtaDate)}`
+                                  : ''
+                              })${f.projectedStockoutDate ? ` · Stockout ${f.projectedStockoutDate}` : ''}`}
                         </span>
                       ) : (
                         f.projectedStockoutDate ?? '—'
