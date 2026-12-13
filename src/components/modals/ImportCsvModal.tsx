@@ -20,12 +20,21 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
+  const resetModalState = () => {
+    setCsvText('');
     setPreviewOpen(false);
     setError(null);
     setStatusMsg(null);
+  };
+
+  useEffect(() => {
+    resetModalState();
   }, [open]);
+
+  const handleClose = () => {
+    resetModalState();
+    onClose();
+  };
 
   const targetLocationId =
     state.activeLocationId !== 'ALL'
@@ -84,6 +93,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
   if (!open) return null;
 
   const supplierMap = new Map(state.suppliers.map((s) => [s.id, s.name]));
+  const locationMap = new Map(state.locations.map((l) => [l.id, `${l.code} (${l.name})`]));
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -98,6 +108,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handlePreview = () => {
@@ -138,7 +149,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-[#12161E] border border-[#262E3D] rounded-lg w-full max-w-3xl max-h-[92vh] flex flex-col">
+      <div className="bg-[#12161E] border border-[#262E3D] rounded-lg w-full max-w-4xl max-h-[92vh] flex flex-col">
         <div className="px-6 py-4 border-b border-[#222936] flex items-center justify-between">
           <div>
             <h2 className="text-lg font-display font-semibold text-slate-100">
@@ -150,7 +161,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="p-2 text-slate-400 hover:text-slate-100 rounded-md"
             aria-label="Close modal"
           >
@@ -261,28 +272,39 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
                       <tr className="bg-[#151B26] text-slate-400 border-b border-[#1E2532]">
                         <th className="py-2 px-3">SKU</th>
                         <th className="py-2 px-2">Product Name</th>
+                        <th className="py-2 px-2">Category</th>
+                        <th className="py-2 px-2">Unit</th>
                         <th className="py-2 px-2 text-right">On Hand</th>
                         <th className="py-2 px-2 text-right">Reserved</th>
                         <th className="py-2 px-2 text-right">Cost (CAD)</th>
+                        <th className="py-2 px-2">Location</th>
                         <th className="py-2 px-3">Supplier</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1E2532]">
                       {previewSummary.rowsToImport.map((item) => (
                         <tr key={item.sku}>
-                          <td className="py-2 px-3 font-mono text-cyan-400">{item.sku}</td>
+                          <td className="py-2 px-3 font-mono text-cyan-400 whitespace-nowrap">{item.sku}</td>
                           <td className="py-2 px-2 text-slate-200">{item.name}</td>
+                          <td className="py-2 px-2 text-slate-300 whitespace-nowrap">{item.category}</td>
+                          <td className="py-2 px-2 text-slate-300 whitespace-nowrap">{item.unitOfMeasure}</td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-100">
                             {item.quantityOnHand}
                           </td>
                           <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-400">
                             {item.reservedQuantity}
                           </td>
-                          <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-200">
+                          <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
                             {formatCad(item.purchaseCostCad)}
                           </td>
-                          <td className="py-2 px-3 text-slate-400">
-                            {supplierMap.get(item.supplierId) ?? 'Unassigned'}
+                          <td className="py-2 px-2 text-slate-300">
+                            <div className="whitespace-nowrap">{item.storageLocation}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {locationMap.get(item.locationId) ?? item.locationId}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3 text-slate-300">
+                            {supplierMap.get(item.supplierId) ?? 'Unknown'}
                           </td>
                         </tr>
                       ))}
@@ -300,7 +322,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
           <div className="pt-3 border-t border-[#222936] flex flex-wrap items-center justify-end gap-3">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648] hover:bg-[#1A202C]"
             >
               {statusMsg ? 'Done' : 'Cancel'}

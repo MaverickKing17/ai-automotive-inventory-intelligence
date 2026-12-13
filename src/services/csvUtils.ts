@@ -228,23 +228,52 @@ export function parseProductsCsv(
       }
     }
 
+    const rawCat = get('category').trim();
+    const matchedCategory = VALID_CATEGORIES.find(
+      (c) => c.toLowerCase() === rawCat.toLowerCase()
+    );
+    if (!rawCat) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Category is required.`
+      );
+    } else if (!matchedCategory) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Invalid Category "${rawCat}".`
+      );
+    }
+
+    const rawUnit = get('unitofmeasure').trim();
+    const matchedUnit = VALID_UNITS.find(
+      (u) => u.toLowerCase() === rawUnit.toLowerCase()
+    );
+    if (!rawUnit) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): UnitOfMeasure is required.`
+      );
+    } else if (!matchedUnit) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Invalid UnitOfMeasure "${rawUnit}".`
+      );
+    }
+
+    const rawSupplier = get('supplier').trim();
+    const matchedSupplier = rawSupplier
+      ? suppliers.find((s) => s.name.trim().toLowerCase() === rawSupplier.toLowerCase())
+      : undefined;
+    if (!rawSupplier) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Supplier is required (blank supplier is not allowed).`
+      );
+    } else if (!matchedSupplier) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Unknown Supplier "${rawSupplier}".`
+      );
+    }
+
     if (rowErrors.length > 0) {
       errors.push(...rowErrors);
       continue;
     }
-
-    const rawCat = get('category') as PartCategory;
-    const category: PartCategory = VALID_CATEGORIES.includes(rawCat)
-      ? rawCat
-      : 'Replacement Components';
-
-    const rawUnit = get('unitofmeasure') as UnitOfMeasure;
-    const unitOfMeasure: UnitOfMeasure = VALID_UNITS.includes(rawUnit) ? rawUnit : 'Each';
-
-    const supplierName = get('supplier').toLowerCase();
-    const matchedSupplier =
-      suppliers.find((s) => supplierName && s.name.toLowerCase().includes(supplierName)) ??
-      suppliers[0];
 
     products.push({
       shopId,
@@ -253,17 +282,17 @@ export function parseProductsCsv(
       name,
       manufacturerPartNumber: get('manufacturerpartnumber') || sku.toUpperCase(),
       brand: get('brand') || 'Aftermarket OE',
-      category,
+      category: matchedCategory!,
       description: get('description') || `${name} imported via CSV.`,
       compatibleVehicles: get('compatiblevehicles') || 'Multi-vehicle fitment',
-      unitOfMeasure,
+      unitOfMeasure: matchedUnit!,
       quantityOnHand,
       reservedQuantity,
       minStockThreshold,
       reorderPoint,
       safetyStockLevel,
       maxStockLevel,
-      supplierId: matchedSupplier?.id ?? '',
+      supplierId: matchedSupplier!.id,
       purchaseCostCad,
       sellingPriceCad,
       storageLocation: get('storagelocation') || 'Receiving Staging',
