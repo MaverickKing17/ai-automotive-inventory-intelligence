@@ -139,15 +139,11 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
 
   const handleQuickDraftPo = (alert: InventoryAlertItem) => {
     const rec = replenishmentMap.get(alert.product.id);
-    const fallbackQty = Math.max(
-      1,
-      (alert.product.maxStockLevel || alert.product.reorderPoint * 2) -
-        (alert.availableQuantity + alert.quantityOnOrder)
-    );
+    if (!rec || rec.recommendedOrderQty <= 0) return;
     onCreateDraftPo(alert.product.supplierId, [
       {
         productId: alert.product.id,
-        orderedQty: rec?.recommendedOrderQty ?? fallbackQty,
+        orderedQty: rec.recommendedOrderQty,
         unitCostCad: alert.product.purchaseCostCad,
       },
     ]);
@@ -458,6 +454,8 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
         ) : (
           <div className="divide-y divide-[#1E2532]">
             {filteredAlerts.map((alert) => {
+              const rec = replenishmentMap.get(alert.product.id);
+              const hasOrderRec = Boolean(rec && rec.recommendedOrderQty > 0);
               const badgeColor = (b: 'Out of Stock' | 'Low Stock' | 'Excess Stock') =>
                 b === 'Out of Stock'
                   ? 'text-rose-400'
@@ -572,17 +570,27 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         <ArrowLeftRight className="w-3 h-3" />
                         Move
                       </button>
-                      {!alert.badges.includes('Excess Stock') && (
-                        <button
-                          type="button"
-                          disabled={!can('CREATE_PO')}
-                          onClick={() => handleQuickDraftPo(alert)}
-                          className="px-2.5 py-1.5 rounded text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
-                        >
-                          <ClipboardList className="w-3 h-3" />
-                          Draft PO
-                        </button>
-                      )}
+                      {!alert.badges.includes('Excess Stock') &&
+                        (hasOrderRec ? (
+                          <button
+                            type="button"
+                            disabled={!can('CREATE_PO')}
+                            onClick={() => handleQuickDraftPo(alert)}
+                            className="px-2.5 py-1.5 rounded text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <ClipboardList className="w-3 h-3" />
+                            Draft PO
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled
+                            title="Covered by inbound/committed stock"
+                            className="px-2.5 py-1.5 rounded text-xs font-medium border border-[#242B38] bg-[#0D1117] text-slate-400 cursor-not-allowed inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            Covered by inbound/committed stock
+                          </button>
+                        ))}
                     </div>
                   </div>
                 </div>
