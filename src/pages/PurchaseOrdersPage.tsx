@@ -48,7 +48,9 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
   const openReceiveModal = (po: PurchaseOrder) => {
     const initial: Record<string, string> = {};
     for (const line of po.lines) {
-      initial[line.id] = String(Math.max(0, line.orderedQty - line.receivedQty));
+      initial[line.id] = String(
+        Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6)
+      );
     }
     setReceiveInputs(initial);
     setReceiveError(null);
@@ -308,7 +310,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                             {l.receivedQty}
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums text-amber-400">
-                            {Math.max(0, l.orderedQty - l.receivedQty)}
+                            {Math.max(0, Math.round((l.orderedQty - l.receivedQty) * 1e6) / 1e6)}
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
                             {formatCad(l.unitCostCad)}
@@ -361,7 +363,10 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
               )}
               <div className="divide-y divide-[#222936] border border-[#222936] rounded-md">
                 {receivingPo.lines.map((line) => {
-                  const remaining = Math.max(0, line.orderedQty - line.receivedQty);
+                  const remaining = Math.max(
+                    0,
+                    Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6
+                  );
                   return (
                     <div
                       key={line.id}

@@ -27,7 +27,7 @@ BayLedger is a physical automotive parts inventory intelligence platform built f
 - Prevents negative physical counts, blocks stock deductions below `reservedQuantity` unless reserved stock is explicitly released in the same action, tracks `previousOnHand → newOnHand` and reservation transitions, and records events to a **local browser-persisted prototype audit log** (`localStorage`) with active role attribution and PO/Repair Order references.
 
 ### 3. Inventory Intelligence & Natural-Language Analyst
-- Deterministic diagnostics flag **Out of Stock**, **Low Stock**, **Excess Inventory**, **Slow-Moving (90+ days dormant)**, **Long-Dormant Stock (105–179 days)**, **Obsolescence Risk / Extended Dormancy Review Prompt (180+ days)**, **Unusual Consumption**, and **Inventory Discrepancies**—each citing recorded ledger values and visible thresholds.
+- Deterministic diagnostics flag **Out of Stock**, **Low Stock**, **Excess Inventory**, **Slow-Moving (90–104 days dormant)**, **Long-Dormant Stock (105–179 days)**, **Obsolescence Risk / Extended Dormancy Review Prompt (180+ days)**, **Unusual Consumption**, and **Inventory Discrepancies**—each citing recorded ledger values and visible thresholds.
 - Includes an optional natural-language inventory assistant backed by a server-side `@google/genai` endpoint (`POST /api/assistant`) with an on-page payload notice and first-query session confirmation before sending the visible catalogue snapshot, separating **Recorded Ledger Facts** from **Estimates & Recommendations**.
 - When `GEMINI_API_KEY` is not configured, the UI reports AI offline status honestly and offers a local **Deterministic Ledger Query** mode with zero external data transmission.
 
@@ -36,7 +36,7 @@ BayLedger is a physical automotive parts inventory intelligence platform built f
 - Displays explicit forecast confidence (`High`, `Medium`, `Preliminary`, `Unavailable`) and data-quality warnings, withholding projected stockout dates when confidence is `Preliminary` or `Unavailable`.
 
 ### 5. Replenishment Intelligence & Purchase Orders
-- Calculates reorder recommendations from effective inventory position (`Available + On Order`, where `On Order` includes `Draft`, `Approved`, `Ordered`, and `Partially Received` open quantities), reorder points, safety stock, max stock targets, and supplier lead times.
+- Calculates reorder recommendations from effective inventory position (`Available + On Order` plus committed draft/approved PO quantities), where **`On Order`** includes `Ordered` and `Partially Received` open quantities only, and **`Draft` / `Approved` PO quantities are tracked and subtracted separately** before recommending new orders, alongside reorder points, safety stock, max stock targets, and supplier lead times.
 - **Human-in-the-loop purchasing**: Recommendations only generate **Draft Purchase Orders** for review (`Draft` → `Approved` → `Ordered` → `Partially Received` → `Received`, plus cancellation from `Draft`/`Approved`/`Ordered`).
 - Receiving partial or full quantities on `Ordered` or `Partially Received` POs posts `PURCHASE_RECEIVED` transactions into the inventory ledger.
 
@@ -108,7 +108,7 @@ APP_URL="http://localhost:3000"
 
 ```bash
 # Install dependencies cleanly from package-lock.json
-npm install
+npm ci
 
 # Run full-stack development server (Express + Vite on port 3000)
 npm run dev

@@ -200,8 +200,21 @@ export const ForecastingPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                      <div>{f.averageDailyUsage.toFixed(2)}/d</div>
-                      <div className="text-[11px] text-slate-400">{f.averageMonthlyUsage.toFixed(1)}/mo</div>
+                      {f.confidence === 'Preliminary' || f.confidence === 'Unavailable' ? (
+                        <div>
+                          <div className="text-slate-500">—</div>
+                          <div className="text-[11px] text-amber-300/80 font-sans">
+                            Insufficient data
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div>{f.averageDailyUsage.toFixed(2)}/d</div>
+                          <div className="text-[11px] text-slate-400">
+                            {f.averageMonthlyUsage.toFixed(1)}/mo
+                          </div>
+                        </>
+                      )}
                     </td>
                     <td
                       className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${

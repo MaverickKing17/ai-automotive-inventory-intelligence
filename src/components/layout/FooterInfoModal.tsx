@@ -44,10 +44,10 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
     sections: [
       {
         heading: 'Four Distinct Stock Quantities',
-        body: 'Effective shop inventory distinguishes Physical On Hand (parts physically on shelves or in bulk tanks), Reserved Quantity (parts allocated to open bay repair orders), Available Quantity (On Hand minus Reserved), and On Order (unreceived units on approved or ordered supplier POs).',
+        body: 'Effective shop inventory distinguishes Physical On Hand (parts physically on shelves or in bulk tanks), Reserved Quantity (parts allocated to open bay repair orders), Available Quantity (On Hand minus Reserved), and On Order (unreceived units on Ordered or Partially Received supplier POs; Draft and Approved PO quantities are tracked and subtracted separately before recommending new orders).',
       },
       {
-        heading: 'Immutable Transaction Ledger',
+        heading: 'Auditable Transaction Ledger',
         body: 'Never overwrite shelf counts silently. Every receipt, repair job consumption, supplier return, customer return, transfer, cycle-count adjustment, or write-off should be recorded as an auditable stock movement with user attribution and reference numbers (RO or PO).',
       },
       {
@@ -158,7 +158,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
       },
       {
         heading: 'AI Query Handling',
-        body: 'When an operator explicitly confirms and submits a query to the optional Natural-Language Inventory Assistant, the application transmits the shop name, province, summary metrics, and every active product in the visible catalogue—including SKU, quantities (on hand, reserved, available, on order), thresholds (min, reorder point, max), unit purchase cost (CAD), stock value (CAD), and 90-day consumption/forecast metrics—to the server-side Gemini AI endpoint. The local Deterministic Ledger Query mode never transmits data externally.',
+        body: 'When an operator explicitly confirms and submits a query to the optional Natural-Language Inventory Assistant, the application sends question and inventorySnapshot to the server-side Gemini AI endpoint. inventorySnapshot contains top-level context (isDemoDataset, shopName, province, currency), summaryMetrics (totalInventoryValueCad, totalActiveSkus, totalUnitsOnHand, lowStockCount, outOfStockCount, slowMovingValueCad), and the products array covering every active SKU in the visible catalogue (sku, name, category, onHand, reserved, available, onOrder, minThreshold, reorderPoint, maxStockLevel, purchaseCostCad, valueCad, consumed90d, avgDailyUsage, estDaysRemaining, daysSinceLastMovement, daysSinceLastConsumption, daysDormant, forecastConfidence). Confirmation persists for the current browser session via sessionStorage. The local Deterministic Ledger Query mode never transmits data externally.',
       },
     ],
   },

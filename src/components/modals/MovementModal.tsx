@@ -225,7 +225,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               Record Stock Movement
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Every inventory change writes an immutable transaction and updates ledger balances.
+              Every inventory change writes an auditable transaction record and updates ledger balances.
             </p>
           </div>
           <button

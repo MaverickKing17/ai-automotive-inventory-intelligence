@@ -604,19 +604,11 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             error: `Line ${lineNum} (${prod.sku}): Order quantity must be greater than 0.`,
           };
         }
-        const roundedQty = Math.round(l.orderedQty);
-        if (roundedQty <= 0) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Fractional quantity (${l.orderedQty}) rounds to 0; enter at least 1.`,
-          };
-        }
-        if (
-          (prod.unitOfMeasure === 'Each' ||
-            prod.unitOfMeasure === 'Set' ||
-            prod.unitOfMeasure === 'Pair') &&
-          !Number.isInteger(l.orderedQty)
-        ) {
+        const isDiscreteUnit =
+          prod.unitOfMeasure === 'Each' ||
+          prod.unitOfMeasure === 'Set' ||
+          prod.unitOfMeasure === 'Pair';
+        if (isDiscreteUnit && !Number.isInteger(l.orderedQty)) {
           return {
             ok: false as const,
             error: `Line ${lineNum} (${prod.sku}): Quantity for unit "${prod.unitOfMeasure}" must be a whole number.`,
@@ -635,7 +627,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           productId: prod.id,
           sku: prod.sku,
           productName: prod.name,
-          orderedQty: roundedQty,
+          orderedQty: l.orderedQty,
           receivedQty: 0,
           unitCostCad: l.unitCostCad,
         });
@@ -785,7 +777,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       // Pre-validate every line atomically before applying any inventory movement
       for (const line of existingPo.lines) {
-        const remaining = Math.max(0, line.orderedQty - line.receivedQty);
+        const remaining = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
         const hasInput = Object.prototype.hasOwnProperty.call(receivedByLine, line.id);
         const rawQty = hasInput ? receivedByLine[line.id] : 0;
 
@@ -872,7 +864,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         updatedLines.push({
           ...line,
-          receivedQty: line.receivedQty + applied,
+          receivedQty: Math.round((line.receivedQty + applied) * 1e6) / 1e6,
         });
       }
 
@@ -880,7 +872,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false as const, error: 'Enter at least one quantity to receive.' };
       }
 
-      const allReceived = updatedLines.every((l) => l.receivedQty >= l.orderedQty);
+      const allReceived = updatedLines.every((l) => l.receivedQty + 1e-6 >= l.orderedQty);
       const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
       const nowIso = new Date().toISOString();
 

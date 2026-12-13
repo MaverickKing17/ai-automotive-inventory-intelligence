@@ -27,7 +27,7 @@ interface OverviewDashboardPageProps {
   onNavigate: (nav: NavSection) => void;
   onOpenFilteredInventory: (statusFilter: StockHealthStatus | 'ALL', productId?: string | null) => void;
   onOpenRecordMovement: (productId: string | null) => void;
-  onCreateDraftPo: (supplierId: string, lines: DraftPoLineSeed[]) => void;
+  onCreateDraftPo: (supplierId: string, lines: DraftPoLineSeed[], locationId?: string) => void;
 }
 
 const DATE_RANGES = [
@@ -129,24 +129,30 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
     [state.movements, visibleProductIds]
   );
 
-  const totalHealthSkus =
+  const totalHealthSkus = metrics.totalActiveSkus;
+  const totalHealthSegmentSum =
     metrics.healthDistribution.healthy +
     metrics.healthDistribution.lowStock +
     metrics.healthDistribution.outOfStock +
     metrics.healthDistribution.excess;
+  const hasDualLowExcess = totalHealthSegmentSum > totalHealthSkus;
 
   const pct = (n: number) => (totalHealthSkus > 0 ? Math.round((n / totalHealthSkus) * 100) : 0);
 
   const handleQuickDraftPo = (alert: InventoryAlertItem) => {
     const rec = replenishmentMap.get(alert.product.id);
     if (!rec || rec.recommendedOrderQty <= 0) return;
-    onCreateDraftPo(alert.product.supplierId, [
-      {
-        productId: alert.product.id,
-        orderedQty: rec.recommendedOrderQty,
-        unitCostCad: alert.product.purchaseCostCad,
-      },
-    ]);
+    onCreateDraftPo(
+      alert.product.supplierId,
+      [
+        {
+          productId: alert.product.id,
+          orderedQty: rec.recommendedOrderQty,
+          unitCostCad: alert.product.purchaseCostCad,
+        },
+      ],
+      alert.product.locationId
+    );
   };
 
   return (
@@ -380,32 +386,59 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
               aria-label="Filter Healthy inventory"
               onClick={() => onOpenFilteredInventory('Healthy')}
               className="bg-emerald-500 hover:bg-emerald-400 h-full transition-colors"
-              style={{ width: `${pct(metrics.healthDistribution.healthy)}%` }}
+              style={{
+                width: `${
+                  totalHealthSegmentSum > 0
+                    ? (metrics.healthDistribution.healthy / totalHealthSegmentSum) * 100
+                    : 0
+                }%`,
+              }}
             />
             <button
               type="button"
               aria-label="Filter Low Stock inventory"
               onClick={() => onOpenFilteredInventory('Low Stock')}
               className="bg-amber-500 hover:bg-amber-400 h-full transition-colors"
-              style={{ width: `${pct(metrics.healthDistribution.lowStock)}%` }}
+              style={{
+                width: `${
+                  totalHealthSegmentSum > 0
+                    ? (metrics.healthDistribution.lowStock / totalHealthSegmentSum) * 100
+                    : 0
+                }%`,
+              }}
             />
             <button
               type="button"
               aria-label="Filter Out of Stock inventory"
               onClick={() => onOpenFilteredInventory('Out of Stock')}
               className="bg-rose-500 hover:bg-rose-400 h-full transition-colors"
-              style={{ width: `${pct(metrics.healthDistribution.outOfStock)}%` }}
+              style={{
+                width: `${
+                  totalHealthSegmentSum > 0
+                    ? (metrics.healthDistribution.outOfStock / totalHealthSegmentSum) * 100
+                    : 0
+                }%`,
+              }}
             />
             <button
               type="button"
               aria-label="Filter Excess Stock inventory"
               onClick={() => onOpenFilteredInventory('Excess Stock')}
               className="bg-cyan-500 hover:bg-cyan-400 h-full transition-colors"
-              style={{ width: `${pct(metrics.healthDistribution.excess)}%` }}
+              style={{
+                width: `${
+                  totalHealthSegmentSum > 0
+                    ? (metrics.healthDistribution.excess / totalHealthSegmentSum) * 100
+                    : 0
+                }%`,
+              }}
             />
           </div>
           <div className="text-[11px] font-mono text-slate-400">
             Turnover Basis: {metrics.turnoverMethodologyNote}
+            {hasDualLowExcess
+              ? ` · Percentages use ${totalHealthSkus} unique active SKUs (dual Low+Excess SKUs carry both badges)`
+              : ''}
           </div>
         </div>
       </div>
@@ -570,27 +603,37 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         <ArrowLeftRight className="w-3 h-3" />
                         Move
                       </button>
-                      {!alert.badges.includes('Excess Stock') &&
-                        (hasOrderRec ? (
-                          <button
-                            type="button"
-                            disabled={!can('CREATE_PO')}
-                            onClick={() => handleQuickDraftPo(alert)}
-                            className="px-2.5 py-1.5 rounded text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
-                          >
-                            <ClipboardList className="w-3 h-3" />
-                            Draft PO
-                          </button>
-                        ) : (
+                      {alert.badges.includes('Excess Stock') ? (
+                        alert.badges.includes('Low Stock') ? (
                           <button
                             type="button"
                             disabled
-                            title="Covered by inbound/committed stock"
-                            className="px-2.5 py-1.5 rounded text-xs font-medium border border-[#242B38] bg-[#0D1117] text-slate-400 cursor-not-allowed inline-flex items-center gap-1 whitespace-nowrap"
+                            title="Bin already exceeds Max Stock due to reservations — resolve reservations first"
+                            className="px-2.5 py-1.5 rounded text-xs font-medium border border-[#242B38] bg-[#0D1117] text-amber-300/90 cursor-not-allowed inline-flex items-center gap-1 whitespace-nowrap"
                           >
-                            Covered by inbound/committed stock
+                            Resolve reservations first
                           </button>
-                        ))}
+                        ) : null
+                      ) : hasOrderRec ? (
+                        <button
+                          type="button"
+                          disabled={!can('CREATE_PO')}
+                          onClick={() => handleQuickDraftPo(alert)}
+                          className="px-2.5 py-1.5 rounded text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <ClipboardList className="w-3 h-3" />
+                          Draft PO
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          title="Covered by inbound/committed stock"
+                          className="px-2.5 py-1.5 rounded text-xs font-medium border border-[#242B38] bg-[#0D1117] text-slate-400 cursor-not-allowed inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          Covered by inbound/committed stock
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

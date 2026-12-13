@@ -120,7 +120,11 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
 
   const selectedMovements = useMemo(() => {
     if (!selectedProduct) return [];
-    return state.movements.filter((m) => m.productId === selectedProduct.id).slice(0, 8);
+    return state.movements
+      .filter((m) => m.productId === selectedProduct.id)
+      .slice()
+      .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime())
+      .slice(0, 8);
   }, [selectedProduct, state.movements]);
 
   const toggleSort = (key: SortKey) => {

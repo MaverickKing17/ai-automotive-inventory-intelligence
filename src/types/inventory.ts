@@ -311,6 +311,7 @@ export interface ReplenishmentRecommendation {
   sku: string;
   productName: string;
   category: PartCategory;
+  locationId: string;
   supplierId: string;
   supplierName: string;
   leadTimeDays: number;
@@ -324,6 +325,7 @@ export interface ReplenishmentRecommendation {
   safetyStockLevel: number;
   maxStockLevel: number;
   averageDailyUsage: number;
+  forecastConfidence: ForecastConfidence;
   estimatedDaysRemaining: number | null;
   unitCostCad: number;
   recommendedOrderQty: number;

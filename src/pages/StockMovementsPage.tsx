@@ -33,21 +33,32 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
 
   const filteredMovements = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return state.movements.filter((m) => {
-      if (state.activeLocationId !== 'ALL' && m.locationId !== state.activeLocationId) {
-        return false;
-      }
-      if (typeFilter !== 'ALL' && m.type !== typeFilter) return false;
-      if (!q) return true;
-      return (
-        m.sku.toLowerCase().includes(q) ||
-        m.productName.toLowerCase().includes(q) ||
-        m.reason.toLowerCase().includes(q) ||
-        m.userName.toLowerCase().includes(q) ||
-        (m.referenceCode ?? '').toLowerCase().includes(q)
-      );
-    });
+    return state.movements
+      .filter((m) => {
+        if (state.activeLocationId !== 'ALL' && m.locationId !== state.activeLocationId) {
+          return false;
+        }
+        if (typeFilter !== 'ALL' && m.type !== typeFilter) return false;
+        if (!q) return true;
+        return (
+          m.sku.toLowerCase().includes(q) ||
+          m.productName.toLowerCase().includes(q) ||
+          m.reason.toLowerCase().includes(q) ||
+          m.userName.toLowerCase().includes(q) ||
+          (m.referenceCode ?? '').toLowerCase().includes(q)
+        );
+      })
+      .slice()
+      .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
   }, [state.movements, state.activeLocationId, typeFilter, search]);
+
+  const sortedAuditLogs = useMemo(
+    () =>
+      state.auditLogs
+        .slice()
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()),
+    [state.auditLogs]
+  );
 
   const handleExportMovements = () => {
     const headers = [
@@ -92,7 +103,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
             Stock Movements & Audit Ledger
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Immutable transaction trail recording every physical receipt, repair consumption, return, transfer, and adjustment.
+            Append-only local transaction trail recording every physical receipt, repair consumption, return, transfer, and adjustment.
           </p>
         </div>
 
@@ -275,7 +286,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E2532] text-xs">
-                {state.auditLogs.map((log) => (
+                {sortedAuditLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-[#171C26]">
                     <td className="py-3 px-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
                       {formatDateCA(

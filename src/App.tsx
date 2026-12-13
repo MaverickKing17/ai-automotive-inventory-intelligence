@@ -30,6 +30,7 @@ function WorkspaceRouter() {
 
   const [poModalOpen, setPoModalOpen] = useState(false);
   const [poSeedSupplierId, setPoSeedSupplierId] = useState<string | undefined>(undefined);
+  const [poSeedLocationId, setPoSeedLocationId] = useState<string | undefined>(undefined);
   const [poSeedLines, setPoSeedLines] = useState<DraftPoLineSeed[] | undefined>(undefined);
   const [poSeedSource, setPoSeedSource] = useState<PurchaseOrder['source']>('Manual');
 
@@ -58,13 +59,19 @@ function WorkspaceRouter() {
 
   const openCreatePoManual = () => {
     setPoSeedSupplierId(undefined);
+    setPoSeedLocationId(undefined);
     setPoSeedLines(undefined);
     setPoSeedSource('Manual');
     setPoModalOpen(true);
   };
 
-  const openCreatePoFromReplenishment = (supplierId: string, lines: DraftPoLineSeed[]) => {
+  const openCreatePoFromReplenishment = (
+    supplierId: string,
+    lines: DraftPoLineSeed[],
+    locationId?: string
+  ) => {
     setPoSeedSupplierId(supplierId);
+    setPoSeedLocationId(locationId);
     setPoSeedLines(lines);
     setPoSeedSource('Replenishment Recommendation');
     setPoModalOpen(true);
@@ -161,6 +168,7 @@ function WorkspaceRouter() {
       <CreatePoModal
         open={poModalOpen}
         initialSupplierId={poSeedSupplierId}
+        initialLocationId={poSeedLocationId}
         initialLines={poSeedLines}
         source={poSeedSource}
         onClose={() => setPoModalOpen(false)}

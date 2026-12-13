@@ -19,6 +19,7 @@ interface DraftPoLineInput {
 interface CreatePoModalProps {
   open: boolean;
   initialSupplierId?: string;
+  initialLocationId?: string;
   initialLines?: DraftPoLineSeed[];
   source?: PurchaseOrder['source'];
   onClose: () => void;
@@ -34,6 +35,7 @@ function parseStrictNumber(raw: string): number {
 export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   open,
   initialSupplierId,
+  initialLocationId,
   initialLines,
   source = 'Manual',
   onClose,
@@ -59,9 +61,10 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
     const eta = new Date(Date.now() + lead * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     setExpectedDeliveryDate(eta);
     setLocationId(
-      state.activeLocationId !== 'ALL'
-        ? state.activeLocationId
-        : state.locations[0]?.id ?? 'loc-north-york'
+      initialLocationId ||
+        (state.activeLocationId !== 'ALL'
+          ? state.activeLocationId
+          : state.locations[0]?.id ?? 'loc-north-york')
     );
     setNotes(
       source === 'Replenishment Recommendation'
@@ -80,7 +83,16 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
     } else {
       setLines([{ productId: '', orderedQty: '', unitCostCad: '' }]);
     }
-  }, [open, initialSupplierId, initialLines, source, state.activeLocationId, state.locations, state.suppliers]);
+  }, [
+    open,
+    initialSupplierId,
+    initialLocationId,
+    initialLines,
+    source,
+    state.activeLocationId,
+    state.locations,
+    state.suppliers,
+  ]);
 
   if (!open) return null;
 
