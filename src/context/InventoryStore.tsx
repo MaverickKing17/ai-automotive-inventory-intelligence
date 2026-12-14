@@ -1,5 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { canPerformAction, PermissionAction } from '../data/canadianConfig';
+import {
+  CANADIAN_POSTAL_REGEX,
+  canPerformAction,
+  formatCanadianPostalCode,
+  PermissionAction,
+  PROVINCIAL_TAX_PRESETS,
+} from '../data/canadianConfig';
 import { createDemoState } from '../data/demoData';
 import { downloadTextFile } from '../services/csvUtils';
 import {
@@ -20,6 +26,7 @@ import {
 } from '../services/statePersistence';
 import {
   AppState,
+  PartCategory,
   Product,
   PurchaseOrder,
   PurchaseOrderLine,
@@ -29,7 +36,73 @@ import {
   ShopUser,
   StockMovement,
   Supplier,
+  UnitOfMeasure,
 } from '../types/inventory';
+
+const VALID_PRODUCT_CATEGORIES: ReadonlySet<PartCategory> = new Set([
+  'Filters',
+  'Brake Pads',
+  'Brake Rotors',
+  'Spark Plugs',
+  'Engine Oil',
+  'Batteries',
+  'Belts',
+  'Fluids',
+  'Wipers',
+  'Replacement Components',
+]);
+
+const VALID_PRODUCT_UNITS: ReadonlySet<UnitOfMeasure> = new Set([
+  'Each',
+  'Set',
+  'Pair',
+  'Litre',
+  'Quart',
+  'Jug (3.78L)',
+  'Drum (205L)',
+  'Box',
+]);
+
+export const MAX_TAX_RATE = 0.3;
+
+export function makeUniqueId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function isValidExpectedDeliveryDate(value: string): boolean {
+  const trimmed = value.trim();
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const d = new Date(Date.UTC(year, month - 1, day));
+    return (
+      d.getUTCFullYear() === year &&
+      d.getUTCMonth() === month - 1 &&
+      d.getUTCDate() === day
+    );
+  }
+  const isoTimestampMatch = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.exec(
+    trimmed
+  );
+  if (isoTimestampMatch) {
+    const year = Number(isoTimestampMatch[1]);
+    const month = Number(isoTimestampMatch[2]);
+    const day = Number(isoTimestampMatch[3]);
+    const d = new Date(Date.UTC(year, month - 1, day));
+    if (
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() !== month - 1 ||
+      d.getUTCDate() !== day
+    ) {
+      return false;
+    }
+    return !Number.isNaN(Date.parse(trimmed));
+  }
+  return false;
+}
 
 export type ProductNumericField =
   | 'quantityOnHand'
@@ -165,8 +238,8 @@ interface InventoryContextValue {
   setActiveUser: (userId: string) => void;
   setActiveLocation: (locationId: string) => void;
   addProduct: (input: CreateProductInput) => { ok: true; product: Product } | { ok: false; error: string };
-  updateProduct: (id: string, patch: Partial<CreateProductInput> & { status?: Product['status'] }) => { ok: true } | { ok: false; error: string };
-  archiveProduct: (id: string) => { ok: true } | { ok: false; error: string };
+  updateProduct: (id: string, patch: Partial<CreateProductInput> & { status?: Product['status']; shopId?: string }) => { ok: true } | { ok: false; error: string };
+  archiveProduct: (id: string, targetStatus?: 'Archived' | 'Active') => { ok: true } | { ok: false; error: string };
   importProductsBatch: (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => { ok: true; count: number } | { ok: false; error: string };
   recordMovement: (input: RecordMovementInput) => { ok: true } | { ok: false; error: string };
   createPurchaseOrder: (input: CreatePoInput) => { ok: true; po: PurchaseOrder } | { ok: false; error: string };
@@ -340,15 +413,29 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const addProduct = useCallback(
     (input: CreateProductInput) => {
+      const cur = stateRef.current;
       if (!can('EDIT_PRODUCT')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot create inventory SKUs.` };
       }
-      const skuTrimmed = input.sku.trim().toUpperCase();
-      if (!skuTrimmed || !input.name.trim()) {
+      const skuTrimmed = (input.sku ?? '').trim().toUpperCase();
+      const nameTrimmed = (input.name ?? '').trim();
+      if (!skuTrimmed || !nameTrimmed) {
         return { ok: false as const, error: 'Product name and SKU are required.' };
       }
-      if (state.products.some((p) => p.sku.toUpperCase() === skuTrimmed)) {
+      if (cur.products.some((p) => p.sku.trim().toUpperCase() === skuTrimmed)) {
         return { ok: false as const, error: `SKU "${skuTrimmed}" already exists in the ledger.` };
+      }
+      if (!VALID_PRODUCT_CATEGORIES.has(input.category)) {
+        return { ok: false as const, error: `Invalid category "${String(input.category)}".` };
+      }
+      if (!VALID_PRODUCT_UNITS.has(input.unitOfMeasure)) {
+        return { ok: false as const, error: `Invalid unit of measure "${String(input.unitOfMeasure)}".` };
+      }
+      if (!input.supplierId || !cur.suppliers.some((s) => s.id === input.supplierId)) {
+        return { ok: false as const, error: `Unknown supplier "${String(input.supplierId)}".` };
+      }
+      if (!input.locationId || !cur.locations.some((l) => l.id === input.locationId)) {
+        return { ok: false as const, error: `Unknown shop location "${String(input.locationId)}".` };
       }
       const validation = validateProductValues(input);
       if (!validation.valid) {
@@ -367,19 +454,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const nowIso = new Date().toISOString();
       const newProduct: Product = {
         ...input,
-        id: `prd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        shopId: state.settings.shopId,
+        id: makeUniqueId('prd'),
+        shopId: cur.settings.shopId,
         sku: skuTrimmed,
-        name: input.name.trim(),
+        name: nameTrimmed,
         status: 'Active',
         createdAt: nowIso,
         updatedAt: nowIso,
-        isDemoData: state.settings.isDemoDataset,
+        isDemoData: cur.settings.isDemoDataset,
       };
 
       const auditEntry = {
-        id: `aud-${Date.now()}`,
-        shopId: state.settings.shopId,
+        id: makeUniqueId('aud'),
+        shopId: cur.settings.shopId,
         timestamp: nowIso,
         userId: activeUser.id,
         userName: activeUser.name,
@@ -394,8 +481,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         newProduct.quantityOnHand > 0
           ? [
               {
-                id: `mov-${Date.now()}-init`,
-                shopId: state.settings.shopId,
+                id: makeUniqueId('mov'),
+                shopId: cur.settings.shopId,
                 locationId: newProduct.locationId,
                 productId: newProduct.id,
                 sku: newProduct.sku,
@@ -414,7 +501,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 reason: 'Initial SKU opening physical count',
                 referenceType: 'CYCLE_COUNT' as const,
                 referenceCode: 'OPENING-COUNT',
-                isDemoData: state.settings.isDemoDataset,
+                isDemoData: cur.settings.isDemoDataset,
               },
             ]
           : [];
@@ -431,28 +518,112 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const, product: newProduct };
     },
-    [activeUser, can, commitState, state.products, state.settings.isDemoDataset, state.settings.shopId]
+    [activeUser, can, commitState]
   );
 
   const updateProduct = useCallback(
-    (id: string, patch: Partial<CreateProductInput> & { status?: Product['status'] }) => {
+    (
+      id: string,
+      patch: Partial<CreateProductInput> & { status?: Product['status']; shopId?: string }
+    ) => {
+      const cur = stateRef.current;
       if (!can('EDIT_PRODUCT')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot edit product records.` };
       }
-      const existing = state.products.find((p) => p.id === id);
+      const existing = cur.products.find((p) => p.id === id);
       if (!existing) return { ok: false as const, error: 'Product not found.' };
 
-      if (
-        patch.quantityOnHand !== undefined &&
-        (!Number.isFinite(patch.quantityOnHand) || Number.isNaN(patch.quantityOnHand) || patch.quantityOnHand < 0)
-      ) {
-        return { ok: false as const, error: 'Quantity on hand cannot be negative or invalid.' };
+      if (patch.shopId !== undefined && patch.shopId !== existing.shopId) {
+        return { ok: false as const, error: 'Shop ID is immutable and cannot be changed on a product.' };
       }
-      if (
-        patch.reservedQuantity !== undefined &&
-        (!Number.isFinite(patch.reservedQuantity) || Number.isNaN(patch.reservedQuantity) || patch.reservedQuantity < 0)
-      ) {
-        return { ok: false as const, error: 'Reserved quantity cannot be negative or invalid.' };
+
+      // Reject quantity changes outright rather than silently ignoring them with ok=true
+      if (patch.quantityOnHand !== undefined || patch.reservedQuantity !== undefined) {
+        return {
+          ok: false as const,
+          error:
+            'On-hand and reserved quantities cannot be edited directly; record a Stock Movement instead.',
+        };
+      }
+
+      // Lock SKU on update (normalized comparison; renaming or duplicating SKU is blocked)
+      if (patch.sku !== undefined) {
+        const nextSku = patch.sku.trim().toUpperCase();
+        if (!nextSku) {
+          return { ok: false as const, error: 'Product SKU is required and cannot be blank.' };
+        }
+        if (nextSku !== existing.sku.trim().toUpperCase()) {
+          return {
+            ok: false as const,
+            error: `SKU "${existing.sku}" is locked after creation and cannot be changed to "${nextSku}".`,
+          };
+        }
+      }
+
+      if (patch.name !== undefined && !patch.name.trim()) {
+        return { ok: false as const, error: 'Product name is required and cannot be blank.' };
+      }
+
+      if (patch.category !== undefined && !VALID_PRODUCT_CATEGORIES.has(patch.category)) {
+        return { ok: false as const, error: `Invalid category "${String(patch.category)}".` };
+      }
+
+      if (patch.supplierId !== undefined) {
+        if (!patch.supplierId.trim() || !cur.suppliers.some((s) => s.id === patch.supplierId)) {
+          return { ok: false as const, error: `Unknown supplier "${String(patch.supplierId)}".` };
+        }
+      }
+
+      if (patch.locationId !== undefined) {
+        if (!patch.locationId.trim() || !cur.locations.some((l) => l.id === patch.locationId)) {
+          return { ok: false as const, error: `Unknown shop location "${String(patch.locationId)}".` };
+        }
+        if (patch.locationId !== existing.locationId) {
+          return {
+            ok: false as const,
+            error: `Cannot change shop location for ${existing.sku} directly on product edit (would relocate ${existing.quantityOnHand} unit(s) without a ledger movement). Record an Inventory Transfer movement instead.`,
+          };
+        }
+      }
+
+      const nextUnit = patch.unitOfMeasure ?? existing.unitOfMeasure;
+      if (patch.unitOfMeasure !== undefined) {
+        if (!VALID_PRODUCT_UNITS.has(patch.unitOfMeasure)) {
+          return {
+            ok: false as const,
+            error: `Invalid unit of measure "${String(patch.unitOfMeasure)}".`,
+          };
+        }
+        if (patch.unitOfMeasure !== existing.unitOfMeasure) {
+          const hasMovements = cur.movements.some((m) => m.productId === id);
+          if (hasMovements) {
+            return {
+              ok: false as const,
+              error: `Cannot change unit of measure for ${existing.sku} ("${existing.unitOfMeasure}" -> "${patch.unitOfMeasure}") while movement history exists.`,
+            };
+          }
+          if (
+            isDiscreteUnit(nextUnit) &&
+            (!Number.isInteger(existing.quantityOnHand) || !Number.isInteger(existing.reservedQuantity))
+          ) {
+            return {
+              ok: false as const,
+              error: `Cannot switch unit to "${nextUnit}" while fractional on-hand or reserved quantities remain.`,
+            };
+          }
+        }
+      }
+
+      if (patch.status !== undefined) {
+        if (patch.status !== 'Active' && patch.status !== 'Archived') {
+          return { ok: false as const, error: `Invalid product status "${String(patch.status)}".` };
+        }
+        if (patch.status === 'Archived' && existing.reservedQuantity > 0) {
+          return {
+            ok: false as const,
+            error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) are currently reserved. Release or consume reservations first.`,
+          };
+        }
       }
 
       const candidate: ProductNumericValues = {
@@ -470,35 +641,39 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false as const, error: validation.error };
       }
 
-      const nextUnit = patch.unitOfMeasure ?? existing.unitOfMeasure;
-      if (
-        isDiscreteUnit(nextUnit) &&
-        (!Number.isInteger(existing.quantityOnHand) || !Number.isInteger(existing.reservedQuantity))
-      ) {
-        return {
-          ok: false as const,
-          error: `Cannot switch unit to "${nextUnit}" while fractional on-hand or reserved quantities remain.`,
-        };
-      }
+      const oldCost = existing.purchaseCostCad;
+      const newCost = candidate.purchaseCostCad;
+      const costChanged = Math.abs(newCost - oldCost) > 1e-9;
+      const oldValuation = Math.round(existing.quantityOnHand * oldCost * 100) / 100;
+      const newValuation = Math.round(existing.quantityOnHand * newCost * 100) / 100;
+      const valuationDelta = Math.round((newValuation - oldValuation) * 100) / 100;
+      const deltaSign = valuationDelta >= 0 ? '+' : '-';
+
+      const auditSummary = costChanged
+        ? `Updated ${existing.sku} · Cost revaluation $${oldCost.toFixed(2)} → $${newCost.toFixed(2)} CAD (inventory valuation impact ${deltaSign}$${Math.abs(valuationDelta).toFixed(2)} CAD across ${existing.quantityOnHand} unit(s): $${oldValuation.toFixed(2)} → $${newValuation.toFixed(2)} CAD)`
+        : `Updated metadata/thresholds for ${existing.sku}`;
 
       const nowIso = new Date().toISOString();
       const saveRes = commitState((prev) => ({
         ...prev,
-        products: prev.products.map((p) =>
-          p.id === id
-            ? {
-                ...p,
-                ...patch,
-                // Ledger integrity: never silently overwrite quantityOnHand or reservedQuantity via generic edit
-                quantityOnHand: p.quantityOnHand,
-                reservedQuantity: p.reservedQuantity,
-                updatedAt: nowIso,
-              }
-            : p
-        ),
+        products: prev.products.map((p) => {
+          if (p.id !== id) return p;
+          return {
+            ...p,
+            ...patch,
+            id: p.id,
+            shopId: p.shopId,
+            sku: p.sku.trim().toUpperCase(),
+            name: patch.name !== undefined ? patch.name.trim() : p.name,
+            locationId: p.locationId,
+            quantityOnHand: p.quantityOnHand,
+            reservedQuantity: p.reservedQuantity,
+            updatedAt: nowIso,
+          };
+        }),
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -507,7 +682,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             action: 'UPDATE_PRODUCT',
             entityType: 'PRODUCT',
             entityId: id,
-            summary: `Updated metadata/thresholds for ${existing.sku}`,
+            summary: auditSummary,
           },
           ...prev.auditLogs,
         ],
@@ -517,36 +692,50 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return { ok: true as const };
     },
-    [activeUser, can, commitState, state.products]
+    [activeUser, can, commitState]
   );
 
   const archiveProduct = useCallback(
-    (id: string) => {
+    (id: string, targetStatus: 'Archived' | 'Active' = 'Archived') => {
+      const cur = stateRef.current;
       if (!can('ARCHIVE_PRODUCT')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot archive products.` };
       }
-      const existing = state.products.find((p) => p.id === id);
+      const existing = cur.products.find((p) => p.id === id);
       if (!existing) return { ok: false as const, error: 'Product not found.' };
 
-      const nextStatus = existing.status === 'Archived' ? 'Active' : 'Archived';
+      if (targetStatus !== 'Archived' && targetStatus !== 'Active') {
+        return { ok: false as const, error: `Invalid target status "${String(targetStatus)}".` };
+      }
+      if (targetStatus === 'Archived' && existing.reservedQuantity > 0) {
+        return {
+          ok: false as const,
+          error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) remain reserved. Release or consume reservations first.`,
+        };
+      }
+      // Idempotent: repeated calls (e.g., double-click) never toggle back
+      if (existing.status === targetStatus) {
+        return { ok: true as const };
+      }
+
       const nowIso = new Date().toISOString();
       const saveRes = commitState((prev) => ({
         ...prev,
         products: prev.products.map((p) =>
-          p.id === id ? { ...p, status: nextStatus, updatedAt: nowIso } : p
+          p.id === id ? { ...p, status: targetStatus, updatedAt: nowIso } : p
         ),
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
             userName: activeUser.name,
             userRole: activeUser.role,
-            action: nextStatus === 'Archived' ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
+            action: targetStatus === 'Archived' ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
             entityType: 'PRODUCT',
             entityId: id,
-            summary: `${nextStatus === 'Archived' ? 'Archived' : 'Restored'} SKU ${existing.sku}`,
+            summary: `${targetStatus === 'Archived' ? 'Archived' : 'Restored'} SKU ${existing.sku}`,
           },
           ...prev.auditLogs,
         ],
@@ -556,23 +745,61 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return { ok: true as const };
     },
-    [activeUser, can, commitState, state.products]
+    [activeUser, can, commitState]
   );
 
   const importProductsBatch = useCallback(
     (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => {
+      const cur = stateRef.current;
       if (!can('IMPORT_CSV')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot import CSV inventories.` };
       }
+      if (items.length === 0) {
+        return { ok: false as const, error: 'No product rows provided for import.' };
+      }
       const nowIso = new Date().toISOString();
-      const existingSkus = new Set(state.products.map((p) => p.sku.toUpperCase()));
+      const existingSkus = new Set(cur.products.map((p) => p.sku.trim().toUpperCase()));
       const newProducts: Product[] = [];
       const openingMovements: StockMovement[] = [];
 
       for (const item of items) {
-        const sku = item.sku.trim().toUpperCase();
-        if (!sku || !item.name.trim()) {
+        const sku = (item.sku ?? '').trim().toUpperCase();
+        const name = (item.name ?? '').trim();
+        if (!sku || !name) {
           return { ok: false as const, error: 'Every imported product must include a valid SKU and Name.' };
+        }
+        if (!VALID_PRODUCT_CATEGORIES.has(item.category)) {
+          return { ok: false as const, error: `SKU ${sku}: Invalid category "${String(item.category)}".` };
+        }
+        if (!VALID_PRODUCT_UNITS.has(item.unitOfMeasure)) {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Invalid unit of measure "${String(item.unitOfMeasure)}".`,
+          };
+        }
+        if (!item.supplierId || !cur.suppliers.some((s) => s.id === item.supplierId)) {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Unknown supplier "${String(item.supplierId)}".`,
+          };
+        }
+        if (!item.locationId || !cur.locations.some((l) => l.id === item.locationId)) {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Unknown shop location "${String(item.locationId)}".`,
+          };
+        }
+        if (item.status !== 'Active' && item.status !== 'Archived') {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Invalid product status "${String(item.status)}".`,
+          };
+        }
+        if (item.status === 'Archived' && item.reservedQuantity > 0) {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Cannot import an Archived product with reserved units (${item.reservedQuantity}).`,
+          };
         }
         const validation = validateProductValues(item);
         if (!validation.valid) {
@@ -591,18 +818,20 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         existingSkus.add(sku);
         const created: Product = {
           ...item,
-          id: `prd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: makeUniqueId('prd'),
+          shopId: cur.settings.shopId,
           sku,
-          name: item.name.trim(),
+          name,
           createdAt: nowIso,
           updatedAt: nowIso,
+          isDemoData: cur.settings.isDemoDataset,
         };
         newProducts.push(created);
 
         if (created.quantityOnHand > 0) {
           openingMovements.push({
-            id: `mov-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-imp`,
-            shopId: created.shopId,
+            id: makeUniqueId('mov'),
+            shopId: cur.settings.shopId,
             locationId: created.locationId,
             productId: created.id,
             sku: created.sku,
@@ -621,9 +850,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             reason: 'Initial SKU opening physical count (CSV import)',
             referenceType: 'CYCLE_COUNT',
             referenceCode: 'CSV-IMPORT',
-            isDemoData: created.isDemoData,
+            isDemoData: cur.settings.isDemoDataset,
           });
         }
+      }
+
+      if (newProducts.length === 0) {
+        return { ok: true as const, count: 0 };
       }
 
       const saveRes = commitState((prev) => ({
@@ -632,7 +865,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         movements: [...openingMovements, ...prev.movements],
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -640,7 +873,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             userRole: activeUser.role,
             action: 'CSV_IMPORT',
             entityType: 'IMPORT',
-            entityId: `csv-${Date.now()}`,
+            entityId: makeUniqueId('csv'),
             summary: `Imported ${newProducts.length} new SKU(s) via CSV (${openingMovements.length} opening stock movement(s))`,
           },
           ...prev.auditLogs,
@@ -652,7 +885,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const, count: newProducts.length };
     },
-    [activeUser, can, commitState, state.products]
+    [activeUser, can, commitState]
   );
 
   const recordMovement = useCallback(
@@ -708,19 +941,23 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const createPurchaseOrder = useCallback(
     (input: CreatePoInput) => {
+      const cur = stateRef.current;
       if (!can('CREATE_PO')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot create purchase orders.` };
       }
-      const supplier = state.suppliers.find((s) => s.id === input.supplierId);
+      const supplier = cur.suppliers.find((s) => s.id === input.supplierId);
       if (!supplier) {
         return { ok: false as const, error: 'Please select a valid supplier.' };
       }
-      const poLocation = state.locations.find((loc) => loc.id === input.locationId);
+      const poLocation = cur.locations.find((loc) => loc.id === input.locationId);
       if (!poLocation) {
         return { ok: false as const, error: 'Please select a valid receiving location.' };
       }
-      if (!input.expectedDeliveryDate?.trim()) {
-        return { ok: false as const, error: 'Expected delivery date is required.' };
+      if (!input.expectedDeliveryDate?.trim() || !isValidExpectedDeliveryDate(input.expectedDeliveryDate)) {
+        return {
+          ok: false as const,
+          error: 'Expected delivery date must be a valid calendar date (YYYY-MM-DD).',
+        };
       }
       if (input.lines.length === 0) {
         return { ok: false as const, error: 'Purchase order must include at least one line item.' };
@@ -736,7 +973,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!l.productId || !l.productId.trim()) {
           return { ok: false as const, error: `Line ${lineNum}: Please select a product SKU.` };
         }
-        const prod = state.products.find((p) => p.id === l.productId);
+        const prod = cur.products.find((p) => p.id === l.productId);
         if (!prod) {
           return {
             ok: false as const,
@@ -759,7 +996,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         if (prod.supplierId !== supplier.id) {
           const prodSupplierName =
-            state.suppliers.find((s) => s.id === prod.supplierId)?.name ?? 'another supplier';
+            cur.suppliers.find((s) => s.id === prod.supplierId)?.name ?? 'another supplier';
           return {
             ok: false as const,
             error: `Line ${lineNum} (${prod.sku}): Product supplier (${prodSupplierName}) differs from PO supplier (${supplier.name}).`,
@@ -767,7 +1004,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         if (prod.locationId !== input.locationId) {
           const prodLocCode =
-            state.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
+            cur.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
           return {
             ok: false as const,
             error: `Line ${lineNum} (${prod.sku}): Product location (${prodLocCode}) differs from PO location (${poLocation.code}).`,
@@ -811,7 +1048,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         lines.push({
-          id: `pol-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          id: makeUniqueId(`pol-${i}`),
           productId: prod.id,
           sku: prod.sku,
           productName: prod.name,
@@ -822,23 +1059,23 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const nowIso = new Date().toISOString();
-      const poNumber = generateNextPoNumber(state.purchaseOrders);
+      const poNumber = generateNextPoNumber(cur.purchaseOrders);
       const po: PurchaseOrder = {
-        id: `po-${Date.now()}`,
-        shopId: state.settings.shopId,
+        id: makeUniqueId('po'),
+        shopId: cur.settings.shopId,
         locationId: input.locationId,
         poNumber,
         supplierId: supplier.id,
         supplierName: supplier.name,
         status: 'Draft',
         createdAt: nowIso,
-        expectedDeliveryDate: input.expectedDeliveryDate,
+        expectedDeliveryDate: input.expectedDeliveryDate.trim(),
         notes: input.notes.trim(),
-        taxRate: state.settings.taxConfig.totalRate,
+        taxRate: cur.settings.taxConfig.totalRate,
         lines,
         createdBy: activeUser.name,
         source: input.source,
-        isDemoData: state.settings.isDemoDataset,
+        isDemoData: cur.settings.isDemoDataset,
       };
 
       const saveRes = commitState((prev) => ({
@@ -846,7 +1083,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         purchaseOrders: [po, ...prev.purchaseOrders],
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -866,28 +1103,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const, po };
     },
-    [
-      activeUser,
-      can,
-      commitState,
-      generateNextPoNumber,
-      state.locations,
-      state.products,
-      state.purchaseOrders,
-      state.settings,
-      state.suppliers,
-    ]
+    [activeUser, can, commitState, generateNextPoNumber]
   );
 
   const transitionPoStatus = useCallback(
     (poId: string, nextStatus: PurchaseOrderStatus) => {
+      const cur = stateRef.current;
       if ((nextStatus === 'Approved' || nextStatus === 'Ordered' || nextStatus === 'Cancelled') && !can('APPROVE_PO')) {
         return {
           ok: false as const,
           error: `Role "${activeUser.role}" cannot approve or submit purchase orders.`,
         };
       }
-      const existing = state.purchaseOrders.find((p) => p.id === poId);
+      const existing = cur.purchaseOrders.find((p) => p.id === poId);
       if (!existing) return { ok: false as const, error: 'Purchase order not found.' };
 
       if (nextStatus === 'Partially Received' || nextStatus === 'Received') {
@@ -929,7 +1157,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }),
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -949,15 +1177,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const };
     },
-    [activeUser, can, commitState, state.purchaseOrders]
+    [activeUser, can, commitState]
   );
 
   const receivePoQuantities = useCallback(
     (poId: string, receivedByLine: Record<string, number>) => {
+      const cur = stateRef.current;
       if (!can('RECEIVE_PO')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot receive shipments.` };
       }
-      const existingPo = state.purchaseOrders.find((p) => p.id === poId);
+      const existingPo = cur.purchaseOrders.find((p) => p.id === poId);
       if (!existingPo) return { ok: false as const, error: 'Purchase order not found.' };
 
       if (existingPo.status !== 'Ordered' && existingPo.status !== 'Partially Received') {
@@ -1002,7 +1231,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         if (remaining > 0 || rawQty > 0) {
-          const prod = state.products.find((p) => p.id === line.productId);
+          const prod = cur.products.find((p) => p.id === line.productId);
           if (!prod) {
             return {
               ok: false as const,
@@ -1031,7 +1260,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false as const, error: 'Enter at least one quantity to receive.' };
       }
 
-      let workingState = state;
+      let workingState = cur;
       let totalReceivedNow = 0;
       const updatedLines: PurchaseOrderLine[] = [];
 
@@ -1085,7 +1314,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ),
         auditLogs: [
           {
-            id: `aud-${Date.now()}-rcv`,
+            id: makeUniqueId('aud'),
             shopId: workingState.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -1105,15 +1334,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       return { ok: true as const };
     },
-    [activeUser, can, commitState, state]
+    [activeUser, can, commitState]
   );
 
   const addOrUpdateSupplier = useCallback(
     (supplierInput: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => {
+      const cur = stateRef.current;
       if (!can('EDIT_SUPPLIER')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot edit suppliers.` };
       }
-      const trimmedName = supplierInput.name.trim();
+      const trimmedName = (supplierInput.name ?? '').trim();
       if (!trimmedName) {
         return { ok: false as const, error: 'Supplier name is required.' };
       }
@@ -1142,7 +1372,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           error: `Minimum order (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
         };
       }
-      if (supplierInput.id && !state.suppliers.some((s) => s.id === supplierInput.id)) {
+      if (supplierInput.province !== undefined && !(supplierInput.province in PROVINCIAL_TAX_PRESETS)) {
+        return {
+          ok: false as const,
+          error: `Invalid Canadian province/territory "${String(supplierInput.province)}".`,
+        };
+      }
+      const isUpdate = supplierInput.id !== undefined;
+      if (isUpdate && (!supplierInput.id?.trim() || !cur.suppliers.some((s) => s.id === supplierInput.id))) {
         return { ok: false as const, error: 'Supplier record not found.' };
       }
 
@@ -1153,15 +1390,24 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         minimumOrderCad: Math.round(minOrder * 100) / 100,
       };
       const nowIso = new Date().toISOString();
-      if (normalizedInput.id) {
+      if (isUpdate) {
+        const targetId = normalizedInput.id!;
         const saveRes = commitState((prev) => ({
           ...prev,
           suppliers: prev.suppliers.map((s) =>
-            s.id === normalizedInput.id ? { ...s, ...normalizedInput } : s
+            s.id === targetId
+              ? {
+                  ...s,
+                  ...normalizedInput,
+                  id: s.id,
+                  shopId: s.shopId,
+                  isDemoData: s.isDemoData,
+                }
+              : s
           ),
           auditLogs: [
             {
-              id: `aud-${Date.now()}`,
+              id: makeUniqueId('aud'),
               shopId: prev.settings.shopId,
               timestamp: nowIso,
               userId: activeUser.id,
@@ -1169,7 +1415,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               userRole: activeUser.role,
               action: 'UPDATE_SUPPLIER',
               entityType: 'SUPPLIER',
-              entityId: normalizedInput.id!,
+              entityId: targetId,
               summary: `Updated supplier ${normalizedInput.name}`,
             },
             ...prev.auditLogs,
@@ -1181,16 +1427,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } else {
         const newSup: Supplier = {
           ...normalizedInput,
-          id: `sup-${Date.now()}`,
-          shopId: state.settings.shopId,
-          isDemoData: state.settings.isDemoDataset,
+          id: makeUniqueId('sup'),
+          shopId: cur.settings.shopId,
+          isDemoData: cur.settings.isDemoDataset,
         };
         const saveRes = commitState((prev) => ({
           ...prev,
           suppliers: [newSup, ...prev.suppliers],
           auditLogs: [
             {
-              id: `aud-${Date.now()}`,
+              id: makeUniqueId('aud'),
               shopId: prev.settings.shopId,
               timestamp: nowIso,
               userId: activeUser.id,
@@ -1210,21 +1456,93 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return { ok: true as const };
     },
-    [activeUser, can, commitState, state.settings.isDemoDataset, state.settings.shopId, state.suppliers]
+    [activeUser, can, commitState]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<ShopSettings>) => {
+      const cur = stateRef.current;
       if (!can('EDIT_SETTINGS')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot modify shop configuration.` };
       }
+      if (patch.shopId !== undefined && patch.shopId !== cur.settings.shopId) {
+        return { ok: false as const, error: 'Shop ID is immutable and cannot be modified.' };
+      }
+      if (patch.shopName !== undefined && !patch.shopName.trim()) {
+        return { ok: false as const, error: 'Shop operating name cannot be blank.' };
+      }
+      if (patch.legalName !== undefined && !patch.legalName.trim()) {
+        return { ok: false as const, error: 'Legal entity name cannot be blank.' };
+      }
+      if (patch.currency !== undefined && patch.currency !== 'CAD') {
+        return { ok: false as const, error: 'Only CAD currency is supported.' };
+      }
+      if (patch.province !== undefined && !(patch.province in PROVINCIAL_TAX_PRESETS)) {
+        return {
+          ok: false as const,
+          error: `Invalid Canadian province/territory "${String(patch.province)}".`,
+        };
+      }
+      if (
+        patch.postalCode !== undefined &&
+        !CANADIAN_POSTAL_REGEX.test(formatCanadianPostalCode(patch.postalCode))
+      ) {
+        return {
+          ok: false as const,
+          error: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
+        };
+      }
+      if (patch.taxConfig !== undefined) {
+        const tc = patch.taxConfig;
+        if (!tc || typeof tc !== 'object') {
+          return { ok: false as const, error: 'Invalid tax configuration.' };
+        }
+        if (!(tc.province in PROVINCIAL_TAX_PRESETS)) {
+          return {
+            ok: false as const,
+            error: `Invalid tax province "${String(tc.province)}".`,
+          };
+        }
+        const rates: [string, number][] = [
+          ['GST rate', tc.gstRate],
+          ['PST/RST rate', tc.pstRate],
+          ['HST rate', tc.hstRate],
+          ['QST rate', tc.qstRate],
+          ['Total tax rate', tc.totalRate],
+        ];
+        for (const [label, rate] of rates) {
+          if (
+            typeof rate !== 'number' ||
+            !Number.isFinite(rate) ||
+            Number.isNaN(rate) ||
+            rate < 0 ||
+            rate > MAX_TAX_RATE
+          ) {
+            return {
+              ok: false as const,
+              error: `${label} must be a finite rate between 0% and 30% (0.00 to 0.30).`,
+            };
+          }
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const saveRes = commitState((prev) => ({
         ...prev,
-        settings: { ...prev.settings, ...patch },
+        settings: {
+          ...prev.settings,
+          ...patch,
+          shopId: prev.settings.shopId,
+          shopName: patch.shopName !== undefined ? patch.shopName.trim() : prev.settings.shopName,
+          legalName: patch.legalName !== undefined ? patch.legalName.trim() : prev.settings.legalName,
+          postalCode:
+            patch.postalCode !== undefined
+              ? formatCanadianPostalCode(patch.postalCode)
+              : prev.settings.postalCode,
+        },
         auditLogs: [
           {
-            id: `aud-${Date.now()}`,
+            id: makeUniqueId('aud'),
             shopId: prev.settings.shopId,
             timestamp: nowIso,
             userId: activeUser.id,
@@ -1248,27 +1566,82 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const addLocation = useCallback(
     (loc: Omit<ShopLocation, 'id' | 'shopId'>) => {
+      const cur = stateRef.current;
       if (!can('EDIT_SETTINGS')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot add shop locations.` };
       }
-      if (!loc.name.trim() || !loc.code.trim()) {
+      const trimmedName = (loc.name ?? '').trim();
+      const normalizedCode = (loc.code ?? '').trim().toUpperCase();
+      if (!trimmedName || !normalizedCode) {
         return { ok: false as const, error: 'Location name and code are required.' };
       }
+      if (cur.locations.some((l) => l.code.trim().toUpperCase() === normalizedCode)) {
+        return {
+          ok: false as const,
+          error: `Location code "${normalizedCode}" already exists.`,
+        };
+      }
+      if (!(loc.province in PROVINCIAL_TAX_PRESETS)) {
+        return {
+          ok: false as const,
+          error: `Invalid Canadian province/territory "${String(loc.province)}".`,
+        };
+      }
+      const formattedPostal = loc.postalCode ? formatCanadianPostalCode(loc.postalCode) : '';
+      if (loc.postalCode?.trim() && !CANADIAN_POSTAL_REGEX.test(formattedPostal)) {
+        return {
+          ok: false as const,
+          error: 'Please enter a valid Canadian postal code for the location (e.g., L4K 1B2).',
+        };
+      }
+      const hasPrimary = cur.locations.some((l) => l.isPrimary);
+      if (loc.isPrimary && hasPrimary) {
+        return {
+          ok: false as const,
+          error: 'A primary location already exists; only one location may be designated primary.',
+        };
+      }
+      if (!loc.isPrimary && !hasPrimary) {
+        return {
+          ok: false as const,
+          error: 'At least one shop location must be designated as primary.',
+        };
+      }
+
+      const nowIso = new Date().toISOString();
       const newLoc: ShopLocation = {
         ...loc,
-        id: `loc-${Date.now()}`,
-        shopId: state.settings.shopId,
+        id: makeUniqueId('loc'),
+        shopId: cur.settings.shopId,
+        name: trimmedName,
+        code: normalizedCode,
+        postalCode: formattedPostal,
       };
       const saveRes = commitState((prev) => ({
         ...prev,
         locations: [...prev.locations, newLoc],
+        auditLogs: [
+          {
+            id: makeUniqueId('aud'),
+            shopId: prev.settings.shopId,
+            timestamp: nowIso,
+            userId: activeUser.id,
+            userName: activeUser.name,
+            userRole: activeUser.role,
+            action: 'ADD_LOCATION',
+            entityType: 'SETTINGS',
+            entityId: newLoc.id,
+            summary: `Added shop location ${newLoc.code} (${newLoc.name})`,
+          },
+          ...prev.auditLogs,
+        ],
       }));
       if (!saveRes.ok) {
         return { ok: false as const, error: saveRes.error };
       }
       return { ok: true as const };
     },
-    [activeUser.role, can, commitState, state.settings.shopId]
+    [activeUser, can, commitState]
   );
 
   const resetDemoData = useCallback(() => {

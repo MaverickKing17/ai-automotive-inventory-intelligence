@@ -214,6 +214,7 @@ export const SettingsPage: React.FC = () => {
 
       {/* Shop Profile & Canadian Tax Configuration */}
       <form
+        noValidate
         onSubmit={handleSaveShop}
         className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-5"
       >
@@ -388,7 +389,7 @@ export const SettingsPage: React.FC = () => {
         </div>
 
         {can('EDIT_SETTINGS') && (
-          <form onSubmit={handleAddLocation} className="pt-3 border-t border-[#222936] grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
+          <form noValidate onSubmit={handleAddLocation} className="pt-3 border-t border-[#222936] grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
             <input
               type="text"
               required

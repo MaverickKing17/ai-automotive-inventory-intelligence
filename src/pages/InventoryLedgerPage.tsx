@@ -68,8 +68,9 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const [sortKey, setSortKey] = useState<SortKey>('name');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<Product | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!presetFilter) return;
@@ -144,12 +145,13 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   };
 
   const handleArchiveClick = (p: Product) => {
+    setArchiveError(null);
     if (p.status === 'Archived') {
-      const res = archiveProduct(p.id);
+      const res = archiveProduct(p.id, 'Active');
       if (!res.ok) {
-        setFeedback(res.error);
+        setFeedback({ type: 'err', text: res.error });
       } else {
-        setFeedback(`${p.sku} restored to Active.`);
+        setFeedback({ type: 'ok', text: `${p.sku} restored to Active.` });
       }
       return;
     }
@@ -159,13 +161,15 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const confirmArchive = () => {
     if (!archiveTarget) return;
     const target = archiveTarget;
-    const res = archiveProduct(target.id);
-    setArchiveTarget(null);
+    const res = archiveProduct(target.id, 'Archived');
     if (!res.ok) {
-      setFeedback(res.error);
-    } else {
-      setFeedback(`${target.sku} archived.`);
+      setArchiveError(res.error);
+      setFeedback({ type: 'err', text: res.error });
+      return;
     }
+    setArchiveError(null);
+    setArchiveTarget(null);
+    setFeedback({ type: 'ok', text: `${target.sku} archived.` });
   };
 
   const statusTone = (status: StockHealthStatus) => {
@@ -226,8 +230,14 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
       </div>
 
       {feedback && (
-        <div className="px-4 py-2.5 rounded-md bg-[#161C27] border border-cyan-500/30 text-xs text-cyan-300 flex items-center justify-between">
-          <span>{feedback}</span>
+        <div
+          className={`px-4 py-2.5 rounded-md border text-xs flex items-center justify-between ${
+            feedback.type === 'err'
+              ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              : 'bg-[#161C27] border-cyan-500/30 text-cyan-300'
+          }`}
+        >
+          <span>{feedback.text}</span>
           <button type="button" onClick={() => setFeedback(null)} className="text-slate-400 hover:text-slate-100">
             <X className="w-4 h-4" />
           </button>
@@ -683,10 +693,19 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                 </div>
               )}
 
+              {archiveError && (
+                <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                  {archiveError}
+                </div>
+              )}
+
               <div className="pt-3 border-t border-[#222936] flex items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setArchiveTarget(null)}
+                  onClick={() => {
+                    setArchiveError(null);
+                    setArchiveTarget(null);
+                  }}
                   className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648] hover:bg-[#1A202C]"
                 >
                   Cancel

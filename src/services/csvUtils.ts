@@ -290,6 +290,20 @@ export function parseProductsCsv(
       );
     }
 
+    const rawStatus = get('status').trim();
+    let resolvedStatus: 'Active' | 'Archived' = 'Active';
+    if (rawStatus) {
+      if (rawStatus.toLowerCase() === 'active') {
+        resolvedStatus = 'Active';
+      } else if (rawStatus.toLowerCase() === 'archived') {
+        resolvedStatus = 'Archived';
+      } else {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): Invalid Status "${rawStatus}" (expected "Active" or "Archived").`
+        );
+      }
+    }
+
     if (rowErrors.length > 0) {
       errors.push(...rowErrors);
       continue;
@@ -316,7 +330,7 @@ export function parseProductsCsv(
       purchaseCostCad,
       sellingPriceCad,
       storageLocation: get('storagelocation') || 'Receiving Staging',
-      status: get('status') === 'Archived' ? 'Archived' : 'Active',
+      status: resolvedStatus,
       isDemoData,
     });
   }

@@ -142,6 +142,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
 
   if (!open) return null;
 
+  const hasMovementHistory = Boolean(
+    editingProduct && state.movements.some((m) => m.productId === editingProduct.id)
+  );
+
   const setNumField = (key: ProductNumericField, value: string) => {
     setNumStrings((prev) => ({ ...prev, [key]: value }));
     setFieldErrors((prev) => {
@@ -184,20 +188,34 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
       return;
     }
 
-    const payload: CreateProductInput = {
-      ...form,
-      ...parsedNumbers,
-    };
-
     if (editingProduct) {
-      const res = updateProduct(editingProduct.id, payload);
+      const {
+        sku: _omitSku,
+        locationId: _omitLocationId,
+        unitOfMeasure: formUnit,
+        ...editableMeta
+      } = form;
+      const {
+        quantityOnHand: _omitOnHand,
+        reservedQuantity: _omitReserved,
+        ...editableThresholdsAndCosts
+      } = parsedNumbers;
+
+      const res = updateProduct(editingProduct.id, {
+        ...editableMeta,
+        ...editableThresholdsAndCosts,
+        ...(hasMovementHistory ? {} : { unitOfMeasure: formUnit }),
+      });
       if (!res.ok) {
         setError(res.error);
         return;
       }
       onClose();
     } else {
-      const res = addProduct(payload);
+      const res = addProduct({
+        ...form,
+        ...parsedNumbers,
+      });
       if (!res.ok) {
         setError(res.error);
         return;
@@ -314,11 +332,12 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                 Unit of Measurement
               </label>
               <select
+                disabled={hasMovementHistory}
                 value={form.unitOfMeasure}
                 onChange={(e) =>
                   setForm({ ...form, unitOfMeasure: e.target.value as UnitOfMeasure })
                 }
-                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
+                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 disabled:opacity-60 focus:outline-none focus:border-cyan-500"
               >
                 {UNITS.map((u) => (
                   <option key={u} value={u}>
@@ -326,6 +345,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                   </option>
                 ))}
               </select>
+              {hasMovementHistory && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Unit locked because movement history exists for this SKU.
+                </p>
+              )}
             </div>
 
             <div>
@@ -350,9 +374,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                 Shop Location
               </label>
               <select
+                disabled={Boolean(editingProduct)}
                 value={form.locationId}
                 onChange={(e) => setForm({ ...form, locationId: e.target.value })}
-                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
+                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 disabled:opacity-60 focus:outline-none focus:border-cyan-500"
               >
                 {state.locations.map((loc) => (
                   <option key={loc.id} value={loc.id}>
@@ -360,6 +385,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
                   </option>
                 ))}
               </select>
+              {editingProduct && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Use an Inventory Transfer movement to move stock between locations.
+                </p>
+              )}
             </div>
 
             <div>
