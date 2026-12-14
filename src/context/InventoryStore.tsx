@@ -5,6 +5,7 @@ import {
   applyStockMovement,
   getAvailableQuantity,
   getQuantityOnOrder,
+  isDiscreteUnit,
   RecordMovementInput,
 } from '../services/inventoryEngine';
 import {
@@ -221,6 +222,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const validation = validateProductValues(input);
       if (!validation.valid) {
         return { ok: false as const, error: validation.error };
+      }
+      if (
+        isDiscreteUnit(input.unitOfMeasure) &&
+        (!Number.isInteger(input.quantityOnHand) || !Number.isInteger(input.reservedQuantity))
+      ) {
+        return {
+          ok: false as const,
+          error: `Initial on-hand and reserved quantities for unit "${input.unitOfMeasure}" must be whole numbers.`,
+        };
       }
 
       const nowIso = new Date().toISOString();
@@ -604,11 +614,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             error: `Line ${lineNum} (${prod.sku}): Order quantity must be greater than 0.`,
           };
         }
-        const isDiscreteUnit =
-          prod.unitOfMeasure === 'Each' ||
-          prod.unitOfMeasure === 'Set' ||
-          prod.unitOfMeasure === 'Pair';
-        if (isDiscreteUnit && !Number.isInteger(l.orderedQty)) {
+        if (isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(l.orderedQty)) {
           return {
             ok: false as const,
             error: `Line ${lineNum} (${prod.sku}): Quantity for unit "${prod.unitOfMeasure}" must be a whole number.`,
@@ -814,13 +820,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} is archived. Restore it before receiving stock.`,
             };
           }
-          if (
-            rawQty > 0 &&
-            (prod.unitOfMeasure === 'Each' ||
-              prod.unitOfMeasure === 'Set' ||
-              prod.unitOfMeasure === 'Pair') &&
-            !Number.isInteger(rawQty)
-          ) {
+          if (rawQty > 0 && isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(rawQty)) {
             return {
               ok: false as const,
               error: `Receiving quantity for SKU ${line.sku} (${prod.unitOfMeasure}) must be a whole number.`,
@@ -915,12 +915,46 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!can('EDIT_SUPPLIER')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot edit suppliers.` };
       }
+      const trimmedName = supplierInput.name.trim();
+      if (!trimmedName) {
+        return { ok: false as const, error: 'Supplier name is required.' };
+      }
+      const lead = supplierInput.leadTimeDays;
+      if (
+        !Number.isFinite(lead) ||
+        Number.isNaN(lead) ||
+        !Number.isInteger(lead) ||
+        lead < 0 ||
+        lead > 365
+      ) {
+        return {
+          ok: false as const,
+          error: 'Lead time must be a whole number of days between 0 and 365.',
+        };
+      }
+      const minOrder = supplierInput.minimumOrderCad;
+      if (!Number.isFinite(minOrder) || Number.isNaN(minOrder) || minOrder < 0) {
+        return {
+          ok: false as const,
+          error: 'Minimum order (CAD) must be a valid non-negative number.',
+        };
+      }
+      if (supplierInput.id && !state.suppliers.some((s) => s.id === supplierInput.id)) {
+        return { ok: false as const, error: 'Supplier record not found.' };
+      }
+
+      const normalizedInput = {
+        ...supplierInput,
+        name: trimmedName,
+        leadTimeDays: lead,
+        minimumOrderCad: Math.round(minOrder * 100) / 100,
+      };
       const nowIso = new Date().toISOString();
-      if (supplierInput.id) {
+      if (normalizedInput.id) {
         setState((prev) => ({
           ...prev,
           suppliers: prev.suppliers.map((s) =>
-            s.id === supplierInput.id ? { ...s, ...supplierInput } : s
+            s.id === normalizedInput.id ? { ...s, ...normalizedInput } : s
           ),
           auditLogs: [
             {
@@ -932,15 +966,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               userRole: activeUser.role,
               action: 'UPDATE_SUPPLIER',
               entityType: 'SUPPLIER',
-              entityId: supplierInput.id!,
-              summary: `Updated supplier ${supplierInput.name}`,
+              entityId: normalizedInput.id!,
+              summary: `Updated supplier ${normalizedInput.name}`,
             },
             ...prev.auditLogs,
           ],
         }));
       } else {
         const newSup: Supplier = {
-          ...supplierInput,
+          ...normalizedInput,
           id: `sup-${Date.now()}`,
           shopId: state.settings.shopId,
           isDemoData: state.settings.isDemoDataset,
@@ -967,7 +1001,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       return { ok: true as const };
     },
-    [activeUser, can, state.settings.isDemoDataset, state.settings.shopId]
+    [activeUser, can, state.settings.isDemoDataset, state.settings.shopId, state.suppliers]
   );
 
   const updateSettings = useCallback(

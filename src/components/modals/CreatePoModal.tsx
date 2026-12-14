@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
 import { formatCad } from '../../data/canadianConfig';
 import { PurchaseOrder } from '../../types/inventory';
@@ -32,6 +32,18 @@ function parseStrictNumber(raw: string): number {
   return Number(trimmed);
 }
 
+function getSafeLeadTimeDays(leadTimeDays?: number): number {
+  if (
+    typeof leadTimeDays === 'number' &&
+    Number.isFinite(leadTimeDays) &&
+    leadTimeDays >= 0 &&
+    leadTimeDays <= 365
+  ) {
+    return leadTimeDays;
+  }
+  return 3;
+}
+
 export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   open,
   initialSupplierId,
@@ -57,7 +69,7 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
     const supId = initialSupplierId || state.suppliers[0]?.id || '';
     setSupplierId(supId);
     const sup = state.suppliers.find((s) => s.id === supId);
-    const lead = sup?.leadTimeDays ?? 3;
+    const lead = getSafeLeadTimeDays(sup?.leadTimeDays);
     const eta = new Date(Date.now() + lead * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     setExpectedDeliveryDate(eta);
     setLocationId(
@@ -104,6 +116,13 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   }, 0);
   const taxAmount = subtotal * state.settings.taxConfig.totalRate;
   const total = subtotal + taxAmount;
+  const selectedSupplier = state.suppliers.find((s) => s.id === supplierId);
+  const supplierMinimumCad = selectedSupplier?.minimumOrderCad ?? 0;
+  const belowSupplierMinimum =
+    Boolean(selectedSupplier) &&
+    Number.isFinite(supplierMinimumCad) &&
+    supplierMinimumCad > 0 &&
+    subtotal < supplierMinimumCad;
 
   const handleAddLine = () => {
     setLines([...lines, { productId: '', orderedQty: '', unitCostCad: '' }]);
@@ -171,8 +190,9 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
                   setSupplierId(supId);
                   const sup = state.suppliers.find((s) => s.id === supId);
                   if (sup) {
+                    const safeLead = getSafeLeadTimeDays(sup.leadTimeDays);
                     setExpectedDeliveryDate(
-                      new Date(Date.now() + sup.leadTimeDays * 24 * 60 * 60 * 1000)
+                      new Date(Date.now() + safeLead * 24 * 60 * 60 * 1000)
                         .toISOString()
                         .slice(0, 10)
                     );
@@ -333,6 +353,18 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
               })}
             </div>
           </div>
+
+          {belowSupplierMinimum && selectedSupplier && (
+            <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Below supplier minimum order of{' '}
+                <strong>{formatCad(supplierMinimumCad)} CAD</strong> for {selectedSupplier.name}{' '}
+                (current pre-tax subtotal: {formatCad(subtotal)} CAD). Saving this draft PO is still
+                permitted.
+              </span>
+            </div>
+          )}
 
           <div className="bg-[#0D1117] border border-[#222936] rounded-md p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
             <div className="text-slate-400">

@@ -6,6 +6,12 @@ import { CanadianProvince, Supplier } from '../types/inventory';
 
 const PROVINCES = Object.keys(PROVINCIAL_TAX_PRESETS) as CanadianProvince[];
 
+function parseStrictNumber(raw: string): number {
+  const trimmed = raw.trim();
+  if (trimmed === '') return NaN;
+  return Number(trimmed);
+}
+
 export const SuppliersPage: React.FC = () => {
   const { state, can, addOrUpdateSupplier } = useInventoryStore();
   const [modalOpen, setModalOpen] = useState(false);
@@ -22,9 +28,9 @@ export const SuppliersPage: React.FC = () => {
     city: '',
     province: 'ON' as CanadianProvince,
     postalCode: '',
-    leadTimeDays: 2,
+    leadTimeDaysInput: '2',
     paymentTerms: 'Net 30',
-    minimumOrderCad: 150,
+    minimumOrderCadInput: '150',
     isActive: true,
   });
 
@@ -41,9 +47,9 @@ export const SuppliersPage: React.FC = () => {
       city: 'Toronto',
       province: state.settings.province,
       postalCode: '',
-      leadTimeDays: 2,
+      leadTimeDaysInput: '2',
       paymentTerms: 'Net 30',
-      minimumOrderCad: 150,
+      minimumOrderCadInput: '150',
       isActive: true,
     });
     setModalOpen(true);
@@ -62,9 +68,9 @@ export const SuppliersPage: React.FC = () => {
       city: s.city,
       province: s.province,
       postalCode: s.postalCode,
-      leadTimeDays: s.leadTimeDays,
+      leadTimeDaysInput: String(s.leadTimeDays),
       paymentTerms: s.paymentTerms,
-      minimumOrderCad: s.minimumOrderCad,
+      minimumOrderCadInput: String(s.minimumOrderCad),
       isActive: s.isActive,
     });
     setModalOpen(true);
@@ -72,9 +78,13 @@ export const SuppliersPage: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    const { leadTimeDaysInput, minimumOrderCadInput, ...rest } = form;
     const res = addOrUpdateSupplier({
-      ...form,
+      ...rest,
       id: editing?.id,
+      leadTimeDays: parseStrictNumber(leadTimeDaysInput),
+      minimumOrderCad: parseStrictNumber(minimumOrderCadInput),
       postalCode: formatCanadianPostalCode(form.postalCode),
     });
     if (!res.ok) {
@@ -200,7 +210,7 @@ export const SuppliersPage: React.FC = () => {
               </div>
             )}
 
-            <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+            <form noValidate onSubmit={handleSubmit} className="space-y-3 text-xs">
               <div>
                 <label className="block text-slate-300 mb-1">Supplier Name *</label>
                 <input
@@ -222,14 +232,16 @@ export const SuppliersPage: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-slate-300 mb-1">Lead Time (Days) *</label>
+                  <label className="block text-slate-300 mb-1">Lead Time (Days, 0–365) *</label>
                   <input
                     type="number"
-                    min={1}
+                    min={0}
+                    max={365}
+                    step={1}
                     required
-                    value={form.leadTimeDays}
+                    value={form.leadTimeDaysInput}
                     onChange={(e) =>
-                      setForm({ ...form, leadTimeDays: Math.max(1, Number(e.target.value)) })
+                      setForm({ ...form, leadTimeDaysInput: e.target.value })
                     }
                     className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 font-mono text-slate-100"
                   />
@@ -285,9 +297,10 @@ export const SuppliersPage: React.FC = () => {
                   <input
                     type="number"
                     min={0}
-                    value={form.minimumOrderCad}
+                    step="0.01"
+                    value={form.minimumOrderCadInput}
                     onChange={(e) =>
-                      setForm({ ...form, minimumOrderCad: Math.max(0, Number(e.target.value)) })
+                      setForm({ ...form, minimumOrderCadInput: e.target.value })
                     }
                     className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 font-mono text-slate-100"
                   />

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, TrendingUp } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
-import { computeForecasts } from '../services/inventoryEngine';
+import { computeForecasts, formatAduDisplay } from '../services/inventoryEngine';
 import { ForecastConfidence } from '../types/inventory';
 
 const WINDOWS = [
@@ -209,7 +209,7 @@ export const ForecastingPage: React.FC = () => {
                         </div>
                       ) : (
                         <>
-                          <div>{f.averageDailyUsage.toFixed(2)}/d</div>
+                          <div>{formatAduDisplay(f.averageDailyUsage)}/d</div>
                           <div className="text-[11px] text-slate-400">
                             {f.averageMonthlyUsage.toFixed(1)}/mo
                           </div>

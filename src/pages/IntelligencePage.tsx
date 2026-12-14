@@ -6,6 +6,7 @@ import {
   computeDashboardMetrics,
   computeForecasts,
   computeIntelligenceInsights,
+  formatAduDisplay,
   getAvailableQuantity,
   getQuantityOnOrder,
 } from '../services/inventoryEngine';
@@ -146,7 +147,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             consumed90d: f?.totalConsumedInWindow ?? 0,
             avgDailyUsage:
               f && (f.confidence === 'High' || f.confidence === 'Medium')
-                ? f.averageDailyUsage
+                ? Math.round(f.averageDailyUsage * 10000) / 10000
                 : null,
             estDaysRemaining:
               f && (f.confidence === 'High' || f.confidence === 'Medium')
@@ -251,7 +252,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
         .map((f) => {
           const isReliable = f.confidence === 'High' || f.confidence === 'Medium';
           const rateText = isReliable
-            ? `${f.averageDailyUsage}/day, Confidence: ${f.confidence}`
+            ? `${formatAduDisplay(f.averageDailyUsage)}/day, Confidence: ${f.confidence}`
             : `Insufficient data for daily rate (Confidence: ${f.confidence})`;
           return `- ${f.sku} (${f.productName}): ${f.totalConsumedInWindow} units consumed in 90d (${rateText}).`;
         })
@@ -276,7 +277,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
                       ? 'interim shelf stockout today'
                       : `~${f.interimStockoutDays} days until interim shelf stockout`
                     : `~${f.inboundAdjustedDaysRemaining} days inbound-adjusted runway`;
-                return `- ${f.sku} (${f.productName}): ${f.availableQuantity} available, ${f.quantityOnOrder} on order, ${f.averageDailyUsage}/day usage -> ${daysText} (${f.confidence} confidence).`;
+                return `- ${f.sku} (${f.productName}): ${f.availableQuantity} available, ${f.quantityOnOrder} on order, ${formatAduDisplay(f.averageDailyUsage)}/day usage -> ${daysText} (${f.confidence} confidence).`;
               })
               .join('\n');
       estimates =

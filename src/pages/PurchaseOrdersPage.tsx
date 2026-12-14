@@ -162,6 +162,10 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
             const subtotal = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
             const tax = subtotal * po.taxRate;
             const total = subtotal + tax;
+            const supplier = state.suppliers.find((s) => s.id === po.supplierId);
+            const belowMinimum =
+              po.status === 'Draft' &&
+              Boolean(supplier && supplier.minimumOrderCad > 0 && subtotal < supplier.minimumOrderCad);
 
             return (
               <div
@@ -324,17 +328,26 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                   </table>
                 </div>
 
-                <div className="flex flex-wrap justify-end gap-6 pt-2 text-xs font-mono tabular-nums border-t border-[#1E2532]">
-                  <span className="text-slate-400">
-                    Subtotal: <strong className="text-slate-200">{formatCad(subtotal)}</strong>
-                  </span>
-                  <span className="text-slate-400">
-                    Tax ({(po.taxRate * 100).toFixed(2).replace(/\.00$/, '')}%):{' '}
-                    <strong className="text-slate-200">{formatCad(tax)}</strong>
-                  </span>
-                  <span className="text-slate-300">
-                    Total: <strong className="text-cyan-400">{formatCad(total)} CAD</strong>
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-4 pt-2 text-xs border-t border-[#1E2532]">
+                  <div>
+                    {belowMinimum && supplier && (
+                      <span className="text-amber-300">
+                        Below supplier minimum order ({formatCad(supplier.minimumOrderCad)} CAD)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-6 font-mono tabular-nums ml-auto">
+                    <span className="text-slate-400">
+                      Subtotal: <strong className="text-slate-200">{formatCad(subtotal)}</strong>
+                    </span>
+                    <span className="text-slate-400">
+                      Tax ({(po.taxRate * 100).toFixed(2).replace(/\.00$/, '')}%):{' '}
+                      <strong className="text-slate-200">{formatCad(tax)}</strong>
+                    </span>
+                    <span className="text-slate-300">
+                      Total: <strong className="text-cyan-400">{formatCad(total)} CAD</strong>
+                    </span>
+                  </div>
                 </div>
               </div>
             );

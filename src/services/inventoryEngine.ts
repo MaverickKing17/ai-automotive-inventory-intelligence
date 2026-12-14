@@ -11,9 +11,30 @@ import {
   StockMovement,
   StockMovementType,
   Supplier,
+  UnitOfMeasure,
 } from '../types/inventory';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export const STATIC_REPLENISHMENT_CAP = 100;
+
+const DISCRETE_UNITS: ReadonlySet<UnitOfMeasure> = new Set([
+  'Each',
+  'Set',
+  'Pair',
+  'Box',
+  'Jug (3.78L)',
+  'Drum (205L)',
+]);
+
+export function isDiscreteUnit(unit: UnitOfMeasure): boolean {
+  return DISCRETE_UNITS.has(unit);
+}
+
+export function formatAduDisplay(adu: number): string {
+  if (!Number.isFinite(adu) || adu <= 0) return '0.00';
+  return adu < 0.01 ? adu.toFixed(4) : adu.toFixed(2);
+}
 
 export function getAvailableQuantity(product: Product): number {
   return Math.max(0, product.quantityOnHand - product.reservedQuantity);
@@ -391,8 +412,8 @@ export function computeForecasts(
         historySpanDays,
         consumptionEvents: consumptionEvents.length,
         totalConsumedInWindow,
-        averageDailyUsage: Math.round(averageDailyUsage * 100) / 100,
-        averageMonthlyUsage: Math.round(averageMonthlyUsage * 10) / 10,
+        averageDailyUsage,
+        averageMonthlyUsage,
         estimatedDaysRemaining,
         inboundAdjustedDaysRemaining,
         coveredByInboundStock,
@@ -417,6 +438,20 @@ export function computeForecasts(
     });
 }
 
+/**
+ * Compute deterministic replenishment recommendations.
+ *
+ * Order Quantity Basis (Physical Stock Target Basis):
+ *   recommendedOrderQty = targetStock − (quantityOnHand + quantityOnOrder + quantityDraftOrApproved)
+ *
+ * - Trigger checks effective available position (availableQuantity + quantityOnOrder <= reorderPoint),
+ *   or (only for High/Medium confidence forecasts) inbound runway < leadTimeDays + 7d.
+ * - Preliminary / Unavailable forecasts NEVER use ADU-driven formulas or runway risk;
+ *   they use static target-to-max (capped at STATIC_REPLENISHMENT_CAP when max is unset) and
+ *   are labelled "static rule — insufficient demand history".
+ * - Receiving recommendedOrderQty never pushes quantityOnHand > maxStockLevel when maxStockLevel > 0
+ *   (covering both reserved = 0 and reserved > 0).
+ */
 export function computeReplenishmentRecommendations(
   products: Product[],
   movements: StockMovement[],
@@ -442,32 +477,66 @@ export function computeReplenishmentRecommendations(
     const quantityOnOrder = getQuantityOnOrder(product.id, purchaseOrders);
     const quantityDraftOrApproved = getQuantityOnDraftOrApproved(product.id, purchaseOrders);
     const effectivePosition = availableQuantity + quantityOnOrder;
-    const leadTimeDays = supplier?.leadTimeDays ?? 3;
+    const rawLead = supplier?.leadTimeDays;
+    const leadTimeDays =
+      typeof rawLead === 'number' && Number.isFinite(rawLead) && rawLead >= 0 && rawLead <= 365
+        ? rawLead
+        : 3;
+    const isReliableForecast =
+      forecast?.confidence === 'High' || forecast?.confidence === 'Medium';
     const adu = forecast?.averageDailyUsage ?? 0;
-    const inboundDaysRemaining = forecast?.inboundAdjustedDaysRemaining ?? null;
+    const inboundDaysRemaining = isReliableForecast
+      ? forecast?.inboundAdjustedDaysRemaining ?? null
+      : null;
 
     const belowReorder = effectivePosition <= product.reorderPoint;
-    const runwayRisk = inboundDaysRemaining !== null && inboundDaysRemaining < leadTimeDays + 7;
+    const runwayRisk =
+      isReliableForecast &&
+      inboundDaysRemaining !== null &&
+      inboundDaysRemaining < leadTimeDays + 7;
 
     if (!belowReorder && !runwayRisk) {
       continue;
     }
 
-    const targetStock =
-      product.maxStockLevel > product.reorderPoint
-        ? product.maxStockLevel
-        : Math.ceil(product.safetyStockLevel + adu * (leadTimeDays + 21));
+    let targetStock: number;
+    if (!isReliableForecast) {
+      // Preliminary or Unavailable confidence: static rule only (never ADU-driven)
+      targetStock =
+        product.maxStockLevel > 0
+          ? product.maxStockLevel
+          : Math.min(
+              STATIC_REPLENISHMENT_CAP,
+              Math.max(product.reorderPoint * 2, product.safetyStockLevel, 1)
+            );
+    } else if (product.maxStockLevel > product.reorderPoint) {
+      targetStock = product.maxStockLevel;
+    } else {
+      const aduTarget = Math.ceil(product.safetyStockLevel + adu * (leadTimeDays + 21));
+      targetStock =
+        product.maxStockLevel > 0
+          ? Math.min(product.maxStockLevel, aduTarget)
+          : aduTarget;
+    }
 
-    const rawOrderQty = targetStock - effectivePosition - quantityDraftOrApproved;
+    const physicalCommitted =
+      product.quantityOnHand + quantityOnOrder + quantityDraftOrApproved;
+    const rawOrderQty = targetStock - physicalCommitted;
     if (rawOrderQty <= 0) continue;
 
-    const isDiscreteUnit =
-      product.unitOfMeasure === 'Each' ||
-      product.unitOfMeasure === 'Set' ||
-      product.unitOfMeasure === 'Pair';
-    const recommendedOrderQty = isDiscreteUnit
+    const discrete = isDiscreteUnit(product.unitOfMeasure);
+    let recommendedOrderQty = discrete
       ? Math.ceil(rawOrderQty)
       : Math.round(rawOrderQty * 100) / 100;
+
+    if (
+      product.maxStockLevel > 0 &&
+      physicalCommitted + recommendedOrderQty > product.maxStockLevel
+    ) {
+      recommendedOrderQty = discrete
+        ? Math.floor(rawOrderQty)
+        : Math.floor(rawOrderQty * 100) / 100;
+    }
 
     if (recommendedOrderQty <= 0) continue;
 
@@ -489,11 +558,18 @@ export function computeReplenishmentRecommendations(
         `Inbound-adjusted cover (${inboundDaysRemaining}d) is below ${leadTimeDays + 7}d threshold (${leadTimeDays}d lead + 7d)`
       );
     }
+    if (!isReliableForecast) {
+      reasons.push(
+        `static rule — insufficient demand history (${forecast?.confidence ?? 'Unavailable'} forecast)`
+      );
+    }
 
-    const arithmetic =
-      quantityDraftOrApproved > 0
-        ? `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − effective ${effectivePosition} − ${quantityDraftOrApproved} on draft/approved POs.`
-        : `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − effective ${effectivePosition}.`;
+    const basisParts = [`${product.quantityOnHand} on hand`];
+    if (quantityOnOrder > 0) basisParts.push(`${quantityOnOrder} on order`);
+    if (quantityDraftOrApproved > 0) {
+      basisParts.push(`${quantityDraftOrApproved} on draft/approved POs`);
+    }
+    const arithmetic = `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − ${physicalCommitted} physical/committed (${basisParts.join(' + ')}).`;
 
     recs.push({
       productId: product.id,
@@ -700,8 +776,10 @@ export function computeIntelligenceInsights(
           metricValue: 'Inbound covered',
         });
       } else {
+        const draftOrApproved = getQuantityOnDraftOrApproved(product.id, purchaseOrders);
+        const physicalCommitted = product.quantityOnHand + onOrder + draftOrApproved;
         const targetLevel = product.maxStockLevel || product.reorderPoint * 2;
-        const targetOrder = Math.max(0, targetLevel - effectivePosition);
+        const targetOrder = Math.max(0, targetLevel - physicalCommitted);
         const estOrderCost = targetOrder * product.purchaseCostCad;
         insights.push({
           id: `ins-low-${product.id}`,
@@ -715,7 +793,7 @@ export function computeIntelligenceInsights(
           whyItMatters:
             forecast?.inboundAdjustedDaysRemaining !== null &&
             forecast?.inboundAdjustedDaysRemaining !== undefined
-              ? `At recorded usage of ${forecast.averageDailyUsage}/day, inbound-adjusted stock covers ~${forecast.inboundAdjustedDaysRemaining} day(s) vs. ${
+              ? `At recorded usage of ${formatAduDisplay(forecast.averageDailyUsage)}/day, inbound-adjusted stock covers ~${forecast.inboundAdjustedDaysRemaining} day(s) vs. ${
                   supplier?.leadTimeDays ?? 3
                 }-day supplier lead time.`
               : `Stock buffer has fallen below configured reorder point (${product.reorderPoint}); lead time is ${
@@ -727,7 +805,7 @@ export function computeIntelligenceInsights(
               ? `Estimated replenishment to target max (${targetLevel}): $${estOrderCost.toFixed(
                   2
                 )} CAD pre-tax (${targetOrder} × $${product.purchaseCostCad.toFixed(2)}).`
-              : `Effective position (${effectivePosition}) already meets target max (${targetLevel}); $0.00 CAD additional replenishment needed.`,
+              : `Physical & committed stock (${physicalCommitted}) already meets target max (${targetLevel}); $0.00 CAD additional replenishment needed.`,
           recommendedAction:
             onOrder > 0
               ? `${onOrder} unit(s) already on order; review remaining gap via Replenishment.`
@@ -1385,18 +1463,15 @@ export function previewStockMovement(
   const previousReserved = product.reservedQuantity;
   const previousAvailable = getAvailableQuantity(product);
 
-  const isDiscreteUnit =
-    product.unitOfMeasure === 'Each' ||
-    product.unitOfMeasure === 'Set' ||
-    product.unitOfMeasure === 'Pair';
+  const discreteUnit = isDiscreteUnit(product.unitOfMeasure);
 
   const invalidQty = !Number.isFinite(input.quantity) || Number.isNaN(input.quantity) || input.quantity <= 0;
   const rawRelease = input.releaseReserved === undefined ? 0 : input.releaseReserved;
   const invalidRelease = !Number.isFinite(rawRelease) || Number.isNaN(rawRelease) || rawRelease < 0;
   const fractionalQtyError =
-    !invalidQty && isDiscreteUnit && !Number.isInteger(input.quantity);
+    !invalidQty && discreteUnit && !Number.isInteger(input.quantity);
   const fractionalReleaseError =
-    !invalidRelease && rawRelease > 0 && isDiscreteUnit && !Number.isInteger(rawRelease);
+    !invalidRelease && rawRelease > 0 && discreteUnit && !Number.isInteger(rawRelease);
 
   let delta = 0;
   if (!invalidQty) {

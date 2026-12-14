@@ -6,6 +6,7 @@ import { formatCad } from '../data/canadianConfig';
 import {
   computeReplenishmentRecommendations,
   computeReservationBlockedReplenishment,
+  formatAduDisplay,
 } from '../services/inventoryEngine';
 
 interface ReplenishmentPageProps {
@@ -181,7 +182,7 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
             Replenishment Intelligence
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Suggested order quantities derived from effective stock (available + on order), draft/approved POs, safety thresholds, and supplier lead times.
+            Order triggers evaluate effective available stock (available + on order) against reorder point. Order quantities use Physical Stock Target Basis: Target Stock − (On Hand + On Order + Draft/Approved POs), so receipts stay within Max Stock Level.
           </p>
         </div>
 
@@ -390,7 +391,7 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
                       <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                         {hasReliableAdu ? (
                           <>
-                            <div className="text-slate-200">{r.averageDailyUsage.toFixed(2)}/d</div>
+                            <div className="text-slate-200">{formatAduDisplay(r.averageDailyUsage)}/d</div>
                             <div className="text-[11px] text-slate-400">
                               {r.estimatedDaysRemaining !== null
                                 ? `${r.estimatedDaysRemaining}d cover`
@@ -401,7 +402,7 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
                           <>
                             <div className="text-slate-500">—</div>
                             <div className="text-[11px] text-amber-400/80 font-sans">
-                              Insufficient data
+                              Static rule (insufficient data)
                             </div>
                           </>
                         )}
