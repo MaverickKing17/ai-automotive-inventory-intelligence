@@ -790,7 +790,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                             ? `Res (${m.absoluteQuantity})`
                             : m.type === 'RESERVATION_RELEASE'
                             ? `Rel (${m.absoluteQuantity})`
-                            : `Xfer (${m.absoluteQuantity})`
+                            : `Bin (${m.absoluteQuantity})`
                           : m.quantityDelta}
                       </td>
                       <td className="py-2.5 px-4 text-slate-400 truncate max-w-[260px]">

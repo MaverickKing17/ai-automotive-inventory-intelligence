@@ -403,7 +403,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
               </select>
               {editingProduct && (
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Use an Inventory Transfer movement to move stock between locations.
+                  Single-quantity prototype: each SKU belongs to one shop location (use Shelf / Bin Change to relabel its storage bin).
                 </p>
               )}
             </div>

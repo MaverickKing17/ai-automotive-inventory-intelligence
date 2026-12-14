@@ -70,6 +70,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
       'PreviousOnHand',
       'NewOnHand',
       'UnitCostCAD',
+      'ValueImpactCAD',
       'Reference',
       'User',
       'Reason',
@@ -84,6 +85,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
         m.previousOnHand,
         m.newOnHand,
         m.unitCostCad.toFixed(2),
+        (Math.round(m.quantityDelta * m.unitCostCad * 100) / 100).toFixed(2),
         m.referenceCode ?? '',
         m.userName,
         `"${m.reason.replace(/"/g, '""')}"`,
@@ -103,7 +105,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
             Stock Movements & Audit Ledger
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Append-only local transaction trail recording every physical receipt, repair consumption, return, transfer, and adjustment.
+            Append-only local transaction trail recording every physical receipt, repair consumption, return, bin change, and adjustment.
           </p>
         </div>
 
@@ -205,7 +207,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
                   </tr>
                 ) : (
                   filteredMovements.map((m) => {
-                    const valueImpact = Math.abs(m.quantityDelta) * m.unitCostCad;
+                    const valueImpact = Math.round(m.quantityDelta * m.unitCostCad * 100) / 100;
                     return (
                       <tr key={m.id} className="hover:bg-[#171C26] transition-colors">
                         <td className="py-3 px-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
@@ -241,7 +243,7 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
                               ? `Reserve (${m.absoluteQuantity})`
                               : m.type === 'RESERVATION_RELEASE'
                               ? `Release (${m.absoluteQuantity})`
-                              : `Transfer (${m.absoluteQuantity})`
+                              : `Bin (${m.absoluteQuantity})`
                             : m.quantityDelta}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
@@ -256,8 +258,20 @@ export const StockMovementsPage: React.FC<StockMovementsPageProps> = ({
                               </div>
                             )}
                         </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                          {formatCad(valueImpact)}
+                        <td
+                          className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                            valueImpact > 0
+                              ? 'text-emerald-400'
+                              : valueImpact < 0
+                              ? 'text-amber-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {valueImpact > 0
+                            ? `+${formatCad(valueImpact)}`
+                            : valueImpact < 0
+                            ? `-${formatCad(Math.abs(valueImpact))}`
+                            : formatCad(0)}
                         </td>
                         <td className="py-3 px-3 font-mono text-[11px] text-slate-300 whitespace-nowrap">
                           {m.referenceCode || '—'}

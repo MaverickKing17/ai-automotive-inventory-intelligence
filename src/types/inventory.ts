@@ -220,6 +220,7 @@ export interface PurchaseOrder {
   receivedAt?: string;
   notes: string;
   taxRate: number;
+  taxConfig?: TaxConfig;
   lines: PurchaseOrderLine[];
   createdBy: string;
   source: 'Manual' | 'Replenishment Recommendation';

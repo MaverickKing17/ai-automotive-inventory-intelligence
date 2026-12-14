@@ -126,7 +126,7 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
 
   if (!open) return null;
 
-  const subtotal = lines.reduce((s, l) => {
+  const subtotalCents = lines.reduce((s, l) => {
     const qty = parseStrictNumber(l.orderedQty);
     const cost = parseStrictNumber(l.unitCostCad);
     if (
@@ -139,17 +139,43 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
     ) {
       return s;
     }
-    return s + qty * cost;
+    return s + Math.round(qty * cost * 100);
   }, 0);
-  const taxAmount = subtotal * state.settings.taxConfig.totalRate;
-  const total = subtotal + taxAmount;
+  const subtotal = subtotalCents / 100;
+  const taxCents = Math.round(subtotalCents * state.settings.taxConfig.totalRate);
+  const taxAmount = taxCents / 100;
+  const total = (subtotalCents + taxCents) / 100;
   const selectedSupplier = state.suppliers.find((s) => s.id === supplierId);
+  const selectedLocation = state.locations.find((loc) => loc.id === locationId);
   const supplierMinimumCad = selectedSupplier?.minimumOrderCad ?? 0;
   const belowSupplierMinimum =
     Boolean(selectedSupplier) &&
     Number.isFinite(supplierMinimumCad) &&
     supplierMinimumCad > 0 &&
     subtotal < supplierMinimumCad;
+
+  const lineMismatches = lines.map((l) => {
+    const prod = activeProducts.find((p) => p.id === l.productId);
+    if (!prod) {
+      return { supplierMismatch: null as string | null, locationMismatch: null as string | null };
+    }
+    const prodSupplierName =
+      state.suppliers.find((s) => s.id === prod.supplierId)?.name ?? prod.supplierId;
+    const prodLocCode =
+      state.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
+    const supplierMismatch =
+      supplierId && prod.supplierId !== supplierId
+        ? `Assigned supplier is ${prodSupplierName} (PO supplier: ${selectedSupplier?.name ?? supplierId}).`
+        : null;
+    const locationMismatch =
+      locationId && prod.locationId !== locationId
+        ? `Assigned shop location is ${prodLocCode} (PO receiving location: ${selectedLocation?.code ?? locationId}).`
+        : null;
+    return { supplierMismatch, locationMismatch };
+  });
+  const mismatchCount = lineMismatches.filter(
+    (m) => m.supplierMismatch !== null || m.locationMismatch !== null
+  ).length;
 
   const handleAddLine = () => {
     setLines([...lines, { productId: '', orderedQty: '', unitCostCad: '' }]);
@@ -324,88 +350,116 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
                   costNum <= MAX_COST_CAD
                     ? qtyNum * costNum
                     : 0;
+                const mismatch = lineMismatches[index];
                 return (
-                  <div
-                    key={`${index}`}
-                    className="p-3 grid grid-cols-12 gap-2 items-center bg-[#0D1117]"
-                  >
-                    <div className="col-span-12 sm:col-span-6">
-                      <select
-                        value={line.productId}
-                        onChange={(e) => {
-                          const prod = activeProducts.find((p) => p.id === e.target.value);
-                          const next = [...lines];
-                          next[index] = {
-                            ...next[index],
-                            productId: e.target.value,
-                            unitCostCad: prod ? String(prod.purchaseCostCad) : '',
-                          };
-                          setLines(next);
-                        }}
-                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-xs text-slate-100"
-                      >
-                        <option value="">Select automotive part (SKU)...</option>
-                        {activeProducts.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.sku} — {p.name}
-                          </option>
-                        ))}
-                      </select>
+                  <div key={`${index}`} className="p-3 space-y-2 bg-[#0D1117]">
+                    <div className="grid grid-cols-12 gap-2 items-center">
+                      <div className="col-span-12 sm:col-span-6">
+                        <select
+                          value={line.productId}
+                          onChange={(e) => {
+                            const prod = activeProducts.find((p) => p.id === e.target.value);
+                            const next = [...lines];
+                            next[index] = {
+                              ...next[index],
+                              productId: e.target.value,
+                              unitCostCad: prod ? String(prod.purchaseCostCad) : '',
+                            };
+                            setLines(next);
+                          }}
+                          className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2.5 py-1.5 text-xs text-slate-100"
+                        >
+                          <option value="">Select automotive part (SKU)...</option>
+                          {activeProducts.map((p) => {
+                            const locCode =
+                              state.locations.find((loc) => loc.id === p.locationId)?.code ??
+                              p.locationId;
+                            const supName =
+                              state.suppliers.find((s) => s.id === p.supplierId)?.name ??
+                              p.supplierId;
+                            return (
+                              <option key={p.id} value={p.id}>
+                                {p.sku} — {p.name} ({locCode} · {supName})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                      <div className="col-span-4 sm:col-span-2">
+                        <input
+                          type="number"
+                          step="any"
+                          placeholder="Qty"
+                          value={line.orderedQty}
+                          onChange={(e) => {
+                            const next = [...lines];
+                            next[index] = {
+                              ...next[index],
+                              orderedQty: e.target.value,
+                            };
+                            setLines(next);
+                          }}
+                          aria-label="Order quantity"
+                          className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <div className="col-span-4 sm:col-span-2">
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="Cost"
+                          value={line.unitCostCad}
+                          onChange={(e) => {
+                            const next = [...lines];
+                            next[index] = {
+                              ...next[index],
+                              unitCostCad: e.target.value,
+                            };
+                            setLines(next);
+                          }}
+                          aria-label="Unit cost CAD"
+                          className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                        />
+                      </div>
+                      <div className="col-span-3 sm:col-span-1 text-right text-xs font-mono tabular-nums text-slate-200">
+                        {formatCad(lineSubtotal)}
+                      </div>
+                      <div className="col-span-1 text-right">
+                        <button
+                          type="button"
+                          onClick={() => setLines(lines.filter((_, idx) => idx !== index))}
+                          className="p-1 text-slate-500 hover:text-rose-400"
+                          aria-label="Remove line"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="col-span-4 sm:col-span-2">
-                      <input
-                        type="number"
-                        step="any"
-                        placeholder="Qty"
-                        value={line.orderedQty}
-                        onChange={(e) => {
-                          const next = [...lines];
-                          next[index] = {
-                            ...next[index],
-                            orderedQty: e.target.value,
-                          };
-                          setLines(next);
-                        }}
-                        aria-label="Order quantity"
-                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
-                      />
-                    </div>
-                    <div className="col-span-4 sm:col-span-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        placeholder="Cost"
-                        value={line.unitCostCad}
-                        onChange={(e) => {
-                          const next = [...lines];
-                          next[index] = {
-                            ...next[index],
-                            unitCostCad: e.target.value,
-                          };
-                          setLines(next);
-                        }}
-                        aria-label="Unit cost CAD"
-                        className="w-full bg-[#12161E] border border-[#2A3344] rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-slate-100"
-                      />
-                    </div>
-                    <div className="col-span-3 sm:col-span-1 text-right text-xs font-mono tabular-nums text-slate-200">
-                      {formatCad(lineSubtotal)}
-                    </div>
-                    <div className="col-span-1 text-right">
-                      <button
-                        type="button"
-                        onClick={() => setLines(lines.filter((_, idx) => idx !== index))}
-                        className="p-1 text-slate-500 hover:text-rose-400"
-                        aria-label="Remove line"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    {(mismatch?.supplierMismatch || mismatch?.locationMismatch) && (
+                      <div className="text-[11px] text-amber-300 flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          {[mismatch.supplierMismatch, mismatch.locationMismatch]
+                            .filter(Boolean)
+                            .join(' ')}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           </div>
+
+          {mismatchCount > 0 && (
+            <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {mismatchCount} line item(s) mismatch the selected PO supplier or receiving
+                location. Change the PO supplier/location or remove mismatched SKUs before saving.
+              </span>
+            </div>
+          )}
 
           {belowSupplierMinimum && selectedSupplier && (
             <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">

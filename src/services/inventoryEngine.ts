@@ -7,6 +7,7 @@ import {
   ProductForecast,
   PurchaseOrder,
   ReplenishmentRecommendation,
+  ShopLocation,
   StockHealthStatus,
   StockMovement,
   StockMovementType,
@@ -203,7 +204,7 @@ export function getMovementTypeLabel(type: StockMovementType): string {
     case 'CUSTOMER_RETURN':
       return 'Customer Return';
     case 'INVENTORY_TRANSFER':
-      return 'Inventory Transfer';
+      return 'Shelf / Bin Change';
     case 'STOCK_ADJUSTMENT':
       return 'Stock Adjustment';
     case 'DAMAGED_WRITEOFF':
@@ -1016,8 +1017,8 @@ export function computeIntelligenceInsights(
         ? 'Cover estimate is unreliable due to insufficient consumption history; hold discretionary reorders and review demand once history stabilizes.'
         : shouldPauseReorders
         ? coverDays === null
-          ? `Pause reorders; no recorded consumption in the ${obsDays}-day window—review supplier return eligibility or inter-bay transfer.`
-          : `Pause reorders; stock cover (~${coverDays} days) exceeds 90 days—review supplier return eligibility or inter-bay transfer.`
+          ? `Pause reorders; no recorded consumption in the ${obsDays}-day window—review supplier return eligibility or lower max target.`
+          : `Pause reorders; stock cover (~${coverDays} days) exceeds 90 days—review supplier return eligibility or lower max target.`
         : isTurningFast
         ? `Above max target but turning over (~${coverDays}d cover < 45d threshold): informational only—consider raising max target if demand persists.`
         : `Above max target with moderate cover (~${coverDays}d cover, 45–90d band); hold discretionary top-ups and re-evaluate max stock target.`;
@@ -1112,7 +1113,7 @@ export function computeIntelligenceInsights(
           )} CAD).`,
           recommendedAction:
             tiedUp > 1000
-              ? 'Verify booked vehicle demand and evaluate supplier RMA credit or inter-shop transfer.'
+              ? 'Verify booked vehicle demand and evaluate supplier RMA credit or shelf-space clearance.'
               : 'Confirm vehicle compatibility and lower max stock level if demand remains infrequent.',
           metricValue: `${daysDormant}d dormant`,
         });
@@ -1642,6 +1643,7 @@ export interface RecordMovementInput {
   referenceCode?: string;
   destinationLocation?: string;
   locationId?: string;
+  unitCostCad?: number;
   idempotencyKey?: string;
 }
 
@@ -1656,9 +1658,51 @@ export interface StockMovementPreview {
   error: string | null;
 }
 
+function validateBinRelabelTarget(
+  product: Product,
+  destinationLocation: string | undefined,
+  locationId: string | undefined,
+  locations?: ShopLocation[]
+): string | null {
+  if (locationId !== undefined && locationId !== product.locationId) {
+    return `Single-quantity prototype: SKU ${product.sku} cannot be transferred to another shop location; use Shelf / Bin Change only to relabel its bin within its assigned location.`;
+  }
+  if (destinationLocation === undefined) return null;
+  const trimmedDest = destinationLocation.trim();
+  if (!trimmedDest) {
+    return 'New storage bin / shelf label is required for a Shelf / Bin Change.';
+  }
+  if (trimmedDest.toLowerCase() === product.storageLocation.trim().toLowerCase()) {
+    return `New storage bin ("${trimmedDest}") matches the current storage bin.`;
+  }
+  if (locations && locations.length > 0) {
+    const otherLoc = locations.find((loc) => {
+      if (loc.id === product.locationId) return false;
+      const escapedCode = loc.code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return (
+        trimmedDest.toLowerCase().includes(loc.name.toLowerCase()) ||
+        new RegExp(`\\b${escapedCode}\\b`, 'i').test(trimmedDest)
+      );
+    });
+    if (otherLoc) {
+      return `Single-quantity prototype: stock for ${product.sku} cannot be transferred to ${otherLoc.name} (${otherLoc.code}). Per-location stock is not split; Shelf / Bin Change only updates the bin label within this SKU’s assigned location.`;
+    }
+  }
+  return null;
+}
+
 export function previewStockMovement(
   product: Product,
-  input: Pick<RecordMovementInput, 'type' | 'quantity' | 'adjustmentDirection' | 'releaseReserved'>
+  input: Pick<
+    RecordMovementInput,
+    | 'type'
+    | 'quantity'
+    | 'adjustmentDirection'
+    | 'releaseReserved'
+    | 'destinationLocation'
+    | 'locationId'
+  >,
+  locations?: ShopLocation[]
 ): StockMovementPreview {
   const previousOnHand = product.quantityOnHand;
   const previousReserved = product.reservedQuantity;
@@ -1707,12 +1751,16 @@ export function previewStockMovement(
   let error: string | null = null;
   if (product.status === 'Archived') {
     error = 'Cannot record stock movements against an archived SKU.';
+  } else if (input.type === 'INVENTORY_TRANSFER' && previousOnHand <= 0) {
+    error = `Cannot relabel bin for ${product.sku}: quantity on hand is 0.`;
   } else if (invalidQty) {
     error = 'Movement quantity must be a valid finite number greater than zero.';
   } else if (exceedsQtyCap) {
     error = `Movement quantity cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`;
   } else if (fractionalQtyError) {
     error = `Quantity for unit "${product.unitOfMeasure}" must be a whole number (received ${input.quantity}).`;
+  } else if (input.type === 'INVENTORY_TRANSFER' && input.quantity !== previousOnHand) {
+    error = `Single-quantity prototype: per-location stock splits are not supported. Bin relabeling must equal full On Hand (${previousOnHand} ${product.unitOfMeasure}).`;
   } else if (invalidRelease) {
     error = 'Reserved release quantity cannot be negative or invalid.';
   } else if (exceedsReleaseCap) {
@@ -1728,6 +1776,13 @@ export function previewStockMovement(
     error = 'Cannot specify a separate reservation release on a reservation or release movement.';
   } else if (rawRelease > 0 && delta >= 0) {
     error = 'Reserved units can only be released alongside a stock deduction movement.';
+  } else if (input.type === 'INVENTORY_TRANSFER') {
+    error = validateBinRelabelTarget(
+      product,
+      input.destinationLocation,
+      input.locationId,
+      locations
+    );
   } else if (input.type === 'STOCK_RESERVATION') {
     if (input.quantity > previousAvailable) {
       error = `Cannot reserve ${input.quantity} ${product.unitOfMeasure}(s) for ${product.sku}. Only ${previousAvailable} available (${previousOnHand} on hand − ${previousReserved} reserved).`;
@@ -1773,7 +1828,15 @@ export function applyStockMovement(
     return { error: 'Selected product was not found in the inventory ledger.' };
   }
   const product = state.products[productIndex];
-  const preview = previewStockMovement(product, input);
+  const preview = previewStockMovement(
+    product,
+    {
+      ...input,
+      destinationLocation:
+        input.type === 'INVENTORY_TRANSFER' ? (input.destinationLocation ?? '') : input.destinationLocation,
+    },
+    state.locations
+  );
   if (preview.error) {
     return { error: preview.error };
   }
@@ -1781,15 +1844,34 @@ export function applyStockMovement(
     return { error: 'A movement reason or work-order/PO note is required for auditability.' };
   }
 
+  const effectiveUnitCostCad =
+    input.unitCostCad !== undefined ? input.unitCostCad : product.purchaseCostCad;
+  if (
+    typeof effectiveUnitCostCad !== 'number' ||
+    !Number.isFinite(effectiveUnitCostCad) ||
+    Number.isNaN(effectiveUnitCostCad) ||
+    effectiveUnitCostCad < 0 ||
+    effectiveUnitCostCad > MAX_COST_CAD
+  ) {
+    return {
+      error: `Movement unitCostCad (${String(effectiveUnitCostCad)}) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
+    };
+  }
+
   const { previousOnHand, newOnHand, previousReserved, newReserved, delta } = preview;
 
   const activeUser = state.users.find((u) => u.id === state.activeUserId) ?? state.users[0];
   const nowIso = new Date().toISOString();
+  const previousBin = product.storageLocation;
+  const trimmedDest = input.destinationLocation?.trim() || undefined;
 
   const movement: StockMovement = {
     id: createUniqueId('mov'),
     shopId: state.settings.shopId,
-    locationId: input.locationId ?? product.locationId,
+    locationId:
+      input.type === 'INVENTORY_TRANSFER'
+        ? product.locationId
+        : (input.locationId ?? product.locationId),
     productId: product.id,
     sku: product.sku,
     productName: product.name,
@@ -1800,14 +1882,17 @@ export function applyStockMovement(
     newOnHand,
     previousReserved,
     newReserved,
-    unitCostCad: product.purchaseCostCad,
+    unitCostCad: effectiveUnitCostCad,
     occurredAt: nowIso,
     userId: activeUser.id,
     userName: activeUser.name,
-    reason: input.reason.trim(),
-    referenceType: input.referenceType ?? 'NONE',
+    reason:
+      input.type === 'INVENTORY_TRANSFER' && trimmedDest
+        ? `Bin ${previousBin} → ${trimmedDest}: ${input.reason.trim()}`
+        : input.reason.trim(),
+    referenceType: input.referenceType ?? (input.type === 'INVENTORY_TRANSFER' ? 'TRANSFER' : 'NONE'),
     referenceCode: input.referenceCode?.trim() || undefined,
-    destinationLocation: input.destinationLocation?.trim() || undefined,
+    destinationLocation: trimmedDest,
     isDemoData: state.settings.isDemoDataset,
   };
 
@@ -1816,8 +1901,8 @@ export function applyStockMovement(
     quantityOnHand: newOnHand,
     reservedQuantity: newReserved,
     storageLocation:
-      input.type === 'INVENTORY_TRANSFER' && input.destinationLocation?.trim()
-        ? input.destinationLocation.trim()
+      input.type === 'INVENTORY_TRANSFER' && trimmedDest
+        ? trimmedDest
         : product.storageLocation,
     updatedAt: nowIso,
   };
@@ -1826,7 +1911,9 @@ export function applyStockMovement(
   nextProducts[productIndex] = updatedProduct;
 
   const summarySuffix =
-    input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE'
+    input.type === 'INVENTORY_TRANSFER' && trimmedDest
+      ? `Bin ${previousBin} → ${trimmedDest} (Full On Hand ${previousOnHand})`
+      : input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE'
       ? `Reserved ${previousReserved} → ${newReserved}`
       : previousReserved !== newReserved
       ? `On Hand ${previousOnHand} → ${newOnHand}, Reserved ${previousReserved} → ${newReserved}`

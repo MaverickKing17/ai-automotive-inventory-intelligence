@@ -1,7 +1,11 @@
 import React, { useMemo } from 'react';
 import { Download } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
-import { formatCad, formatDateCA } from '../data/canadianConfig';
+import {
+  computePoCommitmentSummary,
+  formatCad,
+  formatDateCA,
+} from '../data/canadianConfig';
 import { downloadTextFile, exportProductsToCsv } from '../services/csvUtils';
 import {
   computeDashboardMetrics,
@@ -54,66 +58,23 @@ export const ReportsPage: React.FC = () => {
     return loc ? `${loc.name} (${loc.code})` : state.activeLocationId;
   }, [state.activeLocationId, state.locations]);
 
-  const poTaxSummary = useMemo(() => {
-    let openPreTax = 0;
-    let openTax = 0;
-    let gstTax = 0;
-    let pstTax = 0;
-    let hstTax = 0;
-    let qstTax = 0;
-    let openCount = 0;
-    let draftPreTax = 0;
-    let draftCount = 0;
-    let receivedPreTax = 0;
-    let receivedCount = 0;
+  const poTaxSummary = useMemo(
+    () =>
+      computePoCommitmentSummary(
+        state.purchaseOrders,
+        state.locations,
+        state.activeLocationId,
+        state.settings.taxConfig
+      ),
+    [state.purchaseOrders, state.locations, state.activeLocationId, state.settings.taxConfig]
+  );
 
-    const cfg = state.settings.taxConfig;
-
-    for (const po of state.purchaseOrders) {
-      if (state.activeLocationId !== 'ALL' && po.locationId !== state.activeLocationId) {
-        continue;
-      }
-      if (po.status === 'Cancelled') continue;
-
-      if (po.status === 'Ordered' || po.status === 'Partially Received') {
-        const remainingSub = po.lines.reduce(
-          (s, l) => s + Math.max(0, l.orderedQty - l.receivedQty) * l.unitCostCad,
-          0
-        );
-        openPreTax += remainingSub;
-        openTax += remainingSub * po.taxRate;
-        const scale = cfg.totalRate > 0 ? po.taxRate / cfg.totalRate : 0;
-        gstTax += remainingSub * cfg.gstRate * scale;
-        pstTax += remainingSub * cfg.pstRate * scale;
-        hstTax += remainingSub * cfg.hstRate * scale;
-        qstTax += remainingSub * cfg.qstRate * scale;
-        openCount++;
-      } else if (po.status === 'Draft' || po.status === 'Approved') {
-        const sub = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
-        draftPreTax += sub;
-        draftCount++;
-      } else if (po.status === 'Received') {
-        const sub = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
-        receivedPreTax += sub;
-        receivedCount++;
-      }
-    }
-
-    return {
-      openPreTax,
-      openTax,
-      openGrandTotal: openPreTax + openTax,
-      gstTax,
-      pstTax,
-      hstTax,
-      qstTax,
-      openCount,
-      draftPreTax,
-      draftCount,
-      receivedPreTax,
-      receivedCount,
-    };
-  }, [state.purchaseOrders, state.activeLocationId, state.settings.taxConfig]);
+  const commitmentTaxHeader =
+    poTaxSummary.openCount === 0
+      ? state.settings.taxConfig.label
+      : poTaxSummary.snapshotTaxLabels.length === 1
+      ? poTaxSummary.snapshotTaxLabels[0]
+      : 'PO Tax Snapshots';
 
   const exportValuationReport = () => {
     const csv = exportProductsToCsv(
@@ -164,8 +125,8 @@ export const ReportsPage: React.FC = () => {
         </div>
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>90-Day Repair Parts COGS &amp; Turnover</span>
+          <div className="flex items-center justify-between text-xs text-slate-400 gap-2">
+            <span>90-Day Repair COGS &amp; Turnover ({activeLocationLabel})</span>
             <span
               className={`font-mono text-[11px] font-semibold ${
                 metrics90.turnoverStatus === 'Computed'
@@ -197,7 +158,7 @@ export const ReportsPage: React.FC = () => {
 
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-5 space-y-1.5">
           <div className="text-xs text-slate-400">
-            Active PO Commitments ({state.settings.taxConfig.label})
+            Active PO Commitments ({commitmentTaxHeader})
           </div>
           <div className="text-2xl font-mono font-semibold tabular-nums text-amber-300">
             {formatCad(poTaxSummary.openGrandTotal)}
@@ -210,6 +171,14 @@ export const ReportsPage: React.FC = () => {
             Split: GST {formatCad(poTaxSummary.gstTax)} · HST {formatCad(poTaxSummary.hstTax)} · PST/RST{' '}
             {formatCad(poTaxSummary.pstTax)} · QST {formatCad(poTaxSummary.qstTax)}
           </div>
+          {poTaxSummary.openCount > 0 &&
+            (poTaxSummary.snapshotTaxLabels.length > 1 ||
+              poTaxSummary.snapshotTaxLabels[0] !== state.settings.taxConfig.label) && (
+              <div className="text-[11px] text-amber-300/90 font-mono">
+                PO snapshot tax: {poTaxSummary.snapshotTaxLabels.join(', ')} (shop setting:{' '}
+                {state.settings.taxConfig.label})
+              </div>
+            )}
           <div className="text-[11px] text-slate-500 font-mono">
             Period: Open POs as of {formatDateCA(new Date().toISOString(), state.settings.dateFormat, state.settings.timezone)} ({poTaxSummary.openCount} Ordered/Partial · {activeLocationLabel})
           </div>

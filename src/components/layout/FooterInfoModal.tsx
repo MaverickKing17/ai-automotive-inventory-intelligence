@@ -48,11 +48,11 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
       },
       {
         heading: 'Auditable Transaction Ledger',
-        body: 'Never overwrite shelf counts silently. Every receipt, repair job consumption, supplier return, customer return, transfer, cycle-count adjustment, or write-off should be recorded as an auditable stock movement with user attribution and reference numbers (RO or PO).',
+        body: 'Never overwrite shelf counts silently. Every receipt, repair job consumption, supplier return, customer return, shelf/bin relabel, cycle-count adjustment, or write-off should be recorded as an auditable stock movement with user attribution and reference numbers (RO or PO).',
       },
       {
-        heading: 'Bin & Multi-Location Discipline',
-        body: 'Assign consistent aisle, shelf, and cage locations (such as fluid cages or battery racks) so technicians and parts managers locate high-turn consumables quickly across main and satellite bays.',
+        heading: 'Bin & Shop Location Discipline',
+        body: 'Assign consistent aisle, shelf, and cage bins (such as fluid cages or battery racks) so technicians and parts managers locate high-turn consumables quickly. In Phase 1, each SKU tracks one physical quantity within its assigned shop location.',
       },
     ],
   },
@@ -362,7 +362,7 @@ export const FooterInfoModal: React.FC<FooterInfoModalProps> = ({
                       rows={3}
                       value={demoNotes}
                       onChange={(e) => setDemoNotes(e.target.value)}
-                      placeholder="Number of service bays, multi-location needs, or parts categories..."
+                      placeholder="Number of service bays, shop locations, or parts categories..."
                       className="w-full bg-[#0B0E13] border border-[#283142] rounded-md px-3 py-2 text-sm text-slate-100"
                     />
                   </div>

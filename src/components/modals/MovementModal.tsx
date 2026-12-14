@@ -37,8 +37,8 @@ const MOVEMENT_TYPES: { value: StockMovementType; label: string; hint: string }[
   },
   {
     value: 'INVENTORY_TRANSFER',
-    label: 'Inventory Transfer',
-    hint: 'Transfers stock bin or shop shelf location with audit record.',
+    label: 'Shelf / Bin Change (Full SKU Relabel)',
+    hint: 'Relabels storage bin/shelf within this SKU’s assigned shop location (single-quantity prototype; stock cannot be split across shops).',
   },
   {
     value: 'STOCK_ADJUSTMENT',
@@ -158,13 +158,23 @@ export const MovementModal: React.FC<MovementModalProps> = ({
     Boolean(selectedProduct) && isDeductionType && (selectedProduct?.reservedQuantity ?? 0) > 0;
   const parsedRelease = showReleaseInput ? parseStrictNumber(releaseReservedInput) : 0;
 
+  const selectedProductLoc = selectedProduct
+    ? state.locations.find((l) => l.id === selectedProduct.locationId)
+    : undefined;
+
   const preview = selectedProduct
-    ? previewStockMovement(selectedProduct, {
-        type,
-        quantity: parsedQty,
-        adjustmentDirection,
-        releaseReserved: parsedRelease,
-      })
+    ? previewStockMovement(
+        selectedProduct,
+        {
+          type,
+          quantity: parsedQty,
+          adjustmentDirection,
+          releaseReserved: parsedRelease,
+          destinationLocation: type === 'INVENTORY_TRANSFER' ? destinationLocation : undefined,
+          locationId: selectedProduct.locationId,
+        },
+        state.locations
+      )
     : null;
 
   const qtyValidForDisplay = Number.isFinite(parsedQty) && parsedQty > 0;
@@ -176,7 +186,10 @@ export const MovementModal: React.FC<MovementModalProps> = ({
     setProductId(nextId);
     const nextProd = activeProducts.find((p) => p.id === nextId);
     const nextReserved = nextProd?.reservedQuantity ?? 0;
-    if (type === 'REPAIR_CONSUMED') {
+    if (type === 'INVENTORY_TRANSFER') {
+      setQuantityInput(String(nextProd?.quantityOnHand ?? 0));
+      setReleaseReservedInput('0');
+    } else if (type === 'REPAIR_CONSUMED') {
       setReleaseReservedInput(
         Number.isFinite(parsedQty) && parsedQty > 0
           ? String(Math.min(parsedQty, nextReserved))
@@ -191,12 +204,23 @@ export const MovementModal: React.FC<MovementModalProps> = ({
   const handleTypeChange = (nextType: StockMovementType) => {
     setType(nextType);
     const reserved = selectedProduct?.reservedQuantity ?? 0;
-    if (nextType === 'REPAIR_CONSUMED') {
-      setReleaseReservedInput(
-        Number.isFinite(parsedQty) && parsedQty > 0 ? String(Math.min(parsedQty, reserved)) : '0'
-      );
-    } else {
+    if (nextType === 'INVENTORY_TRANSFER') {
+      setQuantityInput(String(selectedProduct?.quantityOnHand ?? 0));
       setReleaseReservedInput('0');
+    } else {
+      if (type === 'INVENTORY_TRANSFER') {
+        setQuantityInput('1');
+      }
+      if (nextType === 'REPAIR_CONSUMED') {
+        const effectiveQty = type === 'INVENTORY_TRANSFER' ? 1 : parsedQty;
+        setReleaseReservedInput(
+          Number.isFinite(effectiveQty) && effectiveQty > 0
+            ? String(Math.min(effectiveQty, reserved))
+            : '0'
+        );
+      } else {
+        setReleaseReservedInput('0');
+      }
     }
     setReleaseManuallyEdited(false);
   };
@@ -390,16 +414,26 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">Quantity *</label>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                {type === 'INVENTORY_TRANSFER' ? 'Quantity (Full SKU On Hand)' : 'Quantity *'}
+              </label>
               <input
                 type="number"
                 step="any"
                 required
+                disabled={type === 'INVENTORY_TRANSFER'}
                 value={quantityInput}
                 onChange={(e) => handleQuantityChange(e.target.value)}
                 aria-label="Quantity"
-                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-cyan-500"
+                className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm font-mono tabular-nums text-slate-100 disabled:opacity-60 focus:outline-none focus:border-cyan-500"
               />
+              {type === 'INVENTORY_TRANSFER' && selectedProduct && (
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Single-quantity prototype: applies to all {selectedProduct.quantityOnHand}{' '}
+                  {selectedProduct.unitOfMeasure} on hand in{' '}
+                  {selectedProductLoc ? `${selectedProductLoc.code}` : selectedProduct.locationId}.
+                </p>
+              )}
             </div>
           </div>
 
@@ -467,19 +501,27 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </div>
           )}
 
-          {type === 'INVENTORY_TRANSFER' && (
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
-                Destination Bin / Bay Location *
-              </label>
+          {type === 'INVENTORY_TRANSFER' && selectedProduct && (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-300">
+                  New Storage Bin / Shelf ({selectedProductLoc?.code ?? selectedProduct.locationId}) *
+                </label>
+                <span className="text-[11px] font-mono text-slate-400">
+                  Current bin: {selectedProduct.storageLocation}
+                </span>
+              </div>
               <input
                 type="text"
                 required
                 value={destinationLocation}
                 onChange={(e) => setDestinationLocation(e.target.value)}
-                placeholder="e.g., Mississauga Express Bay — Shelf B02"
+                placeholder="e.g., Aisle 3 — Rack B04"
                 className="w-full bg-[#0D1117] border border-[#2A3344] rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-cyan-500"
               />
+              <p className="text-[11px] text-slate-400">
+                Single-quantity prototype: per-location stock splits are not supported; cross-shop relocation is disabled.
+              </p>
             </div>
           )}
 
@@ -497,7 +539,7 @@ export const MovementModal: React.FC<MovementModalProps> = ({
               >
                 <option value="REPAIR_ORDER">Repair Work Order</option>
                 <option value="PO">Purchase Order</option>
-                <option value="TRANSFER">Transfer Slip</option>
+                <option value="TRANSFER">Bin Change Slip</option>
                 <option value="CYCLE_COUNT">Cycle Count</option>
                 <option value="NONE">None</option>
               </select>

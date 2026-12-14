@@ -308,11 +308,16 @@ interface InventoryContextValue {
     input: CreatePoInput
   ) => { ok: true; po: PurchaseOrder; noOp?: boolean; message?: string } | { ok: false; error: string };
   transitionPoStatus: (poId: string, nextStatus: PurchaseOrderStatus) => { ok: true } | { ok: false; error: string };
+  cancelPoRemainder: (
+    poId: string
+  ) => { ok: true; cancelledUnits: number; releasedValueCad: number } | { ok: false; error: string };
   receivePoQuantities: (
     poId: string,
     receivedByLine: Record<string, number>,
     idempotencyKey?: string
-  ) => { ok: true; noOp?: boolean; message?: string } | { ok: false; error: string };
+  ) =>
+    | { ok: true; noOp?: boolean; message?: string; skippedArchivedSkus?: string[] }
+    | { ok: false; error: string };
   addOrUpdateSupplier: (supplier: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => { ok: true } | { ok: false; error: string };
   updateSettings: (patch: Partial<ShopSettings>) => { ok: true } | { ok: false; error: string };
   addLocation: (loc: Omit<ShopLocation, 'id' | 'shopId'>) => { ok: true } | { ok: false; error: string };
@@ -667,9 +672,11 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return { ok: false, error: `Unknown shop location "${String(patch.locationId)}".` };
           }
           if (patch.locationId !== existing.locationId) {
+            const existingLocCode =
+              latest.locations.find((loc) => loc.id === existing.locationId)?.code ?? existing.locationId;
             return {
               ok: false,
-              error: `Cannot change shop location for ${existing.sku} directly on product edit (would relocate ${existing.quantityOnHand} unit(s) without a ledger movement). Record an Inventory Transfer movement instead.`,
+              error: `Cannot change shop location for ${existing.sku} in this single-quantity prototype (each SKU tracks one quantity at one shop location: ${existingLocCode}). Adjust stock out and create a SKU at the target location, or use Shelf / Bin Change to relabel its storage bin within ${existingLocCode}.`,
             };
           }
         }
@@ -1196,6 +1203,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           expectedDeliveryDate: input.expectedDeliveryDate.trim(),
           notes: input.notes.trim(),
           taxRate: latest.settings.taxConfig.totalRate,
+          taxConfig: { ...latest.settings.taxConfig },
           lines,
           createdBy: user.name,
           source: input.source,
@@ -1312,9 +1320,96 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [runMutation]
   );
 
+  const cancelPoRemainder = useCallback(
+    (poId: string) =>
+      runMutation<{ cancelledUnits: number; releasedValueCad: number }>((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'APPROVE_PO')) {
+          return {
+            ok: false,
+            error: `Role "${user.role}" cannot cancel remaining purchase order quantities.`,
+          };
+        }
+        const existing = latest.purchaseOrders.find((p) => p.id === poId);
+        if (!existing) return { ok: false, error: 'Purchase order not found.' };
+        if (existing.status !== 'Partially Received') {
+          return {
+            ok: false,
+            error: `Cancel Remainder is only available for "Partially Received" purchase orders (current status: "${existing.status}").`,
+          };
+        }
+
+        const cancelledDetails: string[] = [];
+        let cancelledUnits = 0;
+        let releasedPreTaxCents = 0;
+        const keptLines: PurchaseOrderLine[] = [];
+
+        for (const line of existing.lines) {
+          const rem = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
+          if (rem > 0) {
+            cancelledUnits = Math.round((cancelledUnits + rem) * 1e6) / 1e6;
+            releasedPreTaxCents += Math.round(rem * line.unitCostCad * 100);
+            cancelledDetails.push(`${rem} × ${line.sku}`);
+          }
+          if (line.receivedQty > 0) {
+            keptLines.push({
+              ...line,
+              orderedQty: line.receivedQty,
+            });
+          }
+        }
+
+        if (cancelledUnits <= 0) {
+          return {
+            ok: false,
+            error: `${existing.poNumber} has no remaining unreceived units to cancel.`,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const releasedValueCad = releasedPreTaxCents / 100;
+        const remainderNote = `Remainder cancelled (${nowIso.slice(0, 10)} by ${user.name}): ${cancelledDetails.join(', ')} (${cancelledUnits} unit(s), $${releasedValueCad.toFixed(2)} CAD pre-tax released).`;
+        const nextStatus: PurchaseOrderStatus = keptLines.length > 0 ? 'Received' : 'Cancelled';
+
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            purchaseOrders: latest.purchaseOrders.map((p) => {
+              if (p.id !== poId) return p;
+              return {
+                ...p,
+                lines: keptLines.length > 0 ? keptLines : p.lines,
+                status: nextStatus,
+                receivedAt: nextStatus === 'Received' ? (p.receivedAt ?? nowIso) : p.receivedAt,
+                notes: p.notes ? `${p.notes} | ${remainderNote}` : remainderNote,
+              };
+            }),
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'CANCEL_PO_REMAINDER',
+                entityType: 'PURCHASE_ORDER',
+                entityId: poId,
+                summary: `Cancelled remainder on ${existing.poNumber} → ${nextStatus}: ${cancelledDetails.join(', ')} (${cancelledUnits} unit(s), $${releasedValueCad.toFixed(2)} CAD pre-tax on-order released)`,
+              },
+              ...latest.auditLogs,
+            ],
+          },
+          result: { cancelledUnits, releasedValueCad },
+        };
+      }),
+    [runMutation]
+  );
+
   const receivePoQuantities = useCallback(
     (poId: string, receivedByLine: Record<string, number>, idempotencyKey?: string) =>
-      runMutation<{ noOp?: boolean; message?: string }>((latest) => {
+      runMutation<{ noOp?: boolean; message?: string; skippedArchivedSkus?: string[] }>((latest) => {
         const user = getLatestActiveUser(latest);
         if (!canPerformAction(user.role, 'RECEIVE_PO')) {
           return { ok: false, error: `Role "${user.role}" cannot receive shipments.` };
@@ -1344,6 +1439,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         const validatedQuantities: Record<string, number> = {};
+        const skippedArchivedSkus: string[] = [];
         let totalRequested = 0;
 
         for (const line of existingPo.lines) {
@@ -1385,12 +1481,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               };
             }
             if (prod.status === 'Archived') {
-              return {
-                ok: false,
-                error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} is archived. Restore it before receiving stock.`,
-              };
-            }
-            if (rawQty > 0 && isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(rawQty)) {
+              if (rawQty > 0) {
+                return {
+                  ok: false,
+                  error: `Cannot receive ${rawQty} for archived SKU ${line.sku}. Set its receiving quantity to 0 to skip it, or restore the SKU first.`,
+                };
+              }
+              skippedArchivedSkus.push(line.sku);
+            } else if (rawQty > 0 && isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(rawQty)) {
               return {
                 ok: false,
                 error: `Receiving quantity for SKU ${line.sku} (${prod.unitOfMeasure}) must be a whole number.`,
@@ -1403,7 +1501,18 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         if (totalRequested <= 0) {
-          return { ok: false, error: 'Enter at least one quantity to receive.' };
+          return {
+            ok: false,
+            error:
+              skippedArchivedSkus.length > 0 &&
+              existingPo.lines.every(
+                (l) =>
+                  l.receivedQty + 1e-6 >= l.orderedQty ||
+                  skippedArchivedSkus.includes(l.sku)
+              )
+                ? `No receivable non-archived units entered (archived SKU(s) skipped: ${skippedArchivedSkus.join(', ')}). Use Cancel Remainder to close out unreceived archived lines.`
+                : 'Enter at least one quantity to receive.',
+          };
         }
 
         let workingState = latest;
@@ -1423,6 +1532,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               referenceType: 'PO',
               referenceCode: existingPo.poNumber,
               locationId: existingPo.locationId,
+              unitCostCad: line.unitCostCad,
             });
             if ('error' in moveRes) {
               return { ok: false, error: moveRes.error };
@@ -1445,6 +1555,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const allReceived = updatedLines.every((l) => l.receivedQty + 1e-6 >= l.orderedQty);
         const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
         const nowIso = new Date().toISOString();
+        const skippedNote =
+          skippedArchivedSkus.length > 0
+            ? ` (skipped archived SKU(s): ${skippedArchivedSkus.join(', ')})`
+            : '';
 
         return {
           ok: true,
@@ -1476,12 +1590,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 action: 'RECEIVE_PO',
                 entityType: 'PURCHASE_ORDER',
                 entityId: poId,
-                summary: `Received ${totalReceivedNow} unit(s) on ${existingPo.poNumber} (${nextStatus})`,
+                summary: `Received ${totalReceivedNow} unit(s) on ${existingPo.poNumber} (${nextStatus})${skippedNote}`,
               },
               ...workingState.auditLogs,
             ],
           },
-          result: { noOp: false },
+          result: {
+            noOp: false,
+            skippedArchivedSkus: skippedArchivedSkus.length > 0 ? skippedArchivedSkus : undefined,
+          },
         };
       }),
     [runMutation]
@@ -1645,37 +1762,73 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             error: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
           };
         }
-        if (patch.taxConfig !== undefined) {
-          const tc = patch.taxConfig;
-          if (!tc || typeof tc !== 'object') {
-            return { ok: false, error: 'Invalid tax configuration.' };
-          }
-          if (!(tc.province in PROVINCIAL_TAX_PRESETS)) {
+        const nextProvince = patch.province ?? latest.settings.province;
+        const resolvedTaxConfig =
+          patch.taxConfig !== undefined
+            ? patch.taxConfig
+            : patch.province !== undefined
+            ? PROVINCIAL_TAX_PRESETS[nextProvince]
+            : latest.settings.taxConfig;
+
+        if (!resolvedTaxConfig || typeof resolvedTaxConfig !== 'object') {
+          return { ok: false, error: 'Invalid tax configuration.' };
+        }
+        if (!(resolvedTaxConfig.province in PROVINCIAL_TAX_PRESETS)) {
+          return {
+            ok: false,
+            error: `Invalid tax province "${String(resolvedTaxConfig.province)}".`,
+          };
+        }
+        if (resolvedTaxConfig.province !== nextProvince) {
+          return {
+            ok: false,
+            error: `Tax configuration province ("${resolvedTaxConfig.province}") must match shop province ("${nextProvince}").`,
+          };
+        }
+        const rates: [string, number][] = [
+          ['GST rate', resolvedTaxConfig.gstRate],
+          ['PST/RST rate', resolvedTaxConfig.pstRate],
+          ['HST rate', resolvedTaxConfig.hstRate],
+          ['QST rate', resolvedTaxConfig.qstRate],
+          ['Total tax rate', resolvedTaxConfig.totalRate],
+        ];
+        for (const [label, rate] of rates) {
+          if (
+            typeof rate !== 'number' ||
+            !Number.isFinite(rate) ||
+            Number.isNaN(rate) ||
+            rate < 0 ||
+            rate > MAX_TAX_RATE
+          ) {
             return {
               ok: false,
-              error: `Invalid tax province "${String(tc.province)}".`,
+              error: `${label} must be a finite rate between 0% and 30% (0.00 to 0.30).`,
             };
           }
-          const rates: [string, number][] = [
-            ['GST rate', tc.gstRate],
-            ['PST/RST rate', tc.pstRate],
-            ['HST rate', tc.hstRate],
-            ['QST rate', tc.qstRate],
-            ['Total tax rate', tc.totalRate],
-          ];
-          for (const [label, rate] of rates) {
-            if (
-              typeof rate !== 'number' ||
-              !Number.isFinite(rate) ||
-              Number.isNaN(rate) ||
-              rate < 0 ||
-              rate > MAX_TAX_RATE
-            ) {
-              return {
-                ok: false,
-                error: `${label} must be a finite rate between 0% and 30% (0.00 to 0.30).`,
-              };
-            }
+        }
+        const componentSum =
+          resolvedTaxConfig.gstRate +
+          resolvedTaxConfig.pstRate +
+          resolvedTaxConfig.hstRate +
+          resolvedTaxConfig.qstRate;
+        if (Math.abs(componentSum - resolvedTaxConfig.totalRate) > 1e-4) {
+          return {
+            ok: false,
+            error: `Tax component rates (${(componentSum * 100).toFixed(3)}%) do not equal totalRate (${(resolvedTaxConfig.totalRate * 100).toFixed(3)}%).`,
+          };
+        }
+        if (!resolvedTaxConfig.label || !resolvedTaxConfig.label.trim()) {
+          return { ok: false, error: 'Tax configuration label is required.' };
+        }
+        const pctInLabel = /\((\d+(?:\.\d+)?)%\)/.exec(resolvedTaxConfig.label);
+        if (pctInLabel) {
+          const labelPct = Number(pctInLabel[1]);
+          const actualPct = resolvedTaxConfig.totalRate * 100;
+          if (Number.isFinite(labelPct) && Math.abs(labelPct - actualPct) > 0.05) {
+            return {
+              ok: false,
+              error: `Tax label "${resolvedTaxConfig.label}" disagrees with effective rate (${actualPct.toFixed(2).replace(/\.?0+$/, '')}%).`,
+            };
           }
         }
 
@@ -1687,6 +1840,8 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             settings: {
               ...latest.settings,
               ...patch,
+              province: nextProvince,
+              taxConfig: { ...resolvedTaxConfig },
               shopId: latest.settings.shopId,
               shopName: patch.shopName !== undefined ? patch.shopName.trim() : latest.settings.shopName,
               legalName: patch.legalName !== undefined ? patch.legalName.trim() : latest.settings.legalName,
@@ -1706,7 +1861,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 action: 'UPDATE_SETTINGS',
                 entityType: 'SETTINGS',
                 entityId: latest.settings.shopId,
-                summary: 'Updated Canadian shop configuration / tax / units settings',
+                summary: `Updated Canadian shop profile (${nextProvince} · ${resolvedTaxConfig.label})`,
               },
               ...latest.auditLogs,
             ],
@@ -1945,6 +2100,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       recordMovement,
       createPurchaseOrder,
       transitionPoStatus,
+      cancelPoRemainder,
       receivePoQuantities,
       addOrUpdateSupplier,
       updateSettings,
@@ -1974,6 +2130,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       recordMovement,
       createPurchaseOrder,
       transitionPoStatus,
+      cancelPoRemainder,
       receivePoQuantities,
       addOrUpdateSupplier,
       updateSettings,

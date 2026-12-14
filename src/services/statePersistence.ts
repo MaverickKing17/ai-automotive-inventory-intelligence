@@ -1,5 +1,7 @@
+import { PROVINCIAL_TAX_PRESETS } from '../data/canadianConfig';
 import {
   AppState,
+  CanadianProvince,
   Product,
   PurchaseOrderStatus,
   StockMovementType,
@@ -130,8 +132,39 @@ export function validateAppState(rawInput: unknown): StateValidationResult {
   if (settings.currency !== 'CAD') {
     return { valid: false, error: `Unsupported currency "${String(settings.currency)}".` };
   }
-  if (!isPlainObject(settings.taxConfig) || !isFiniteInRange(settings.taxConfig.totalRate, 0, 1)) {
-    return { valid: false, error: 'Settings must include a valid "taxConfig" with finite "totalRate" (0..1).' };
+  if (
+    typeof settings.province !== 'string' ||
+    !(settings.province in PROVINCIAL_TAX_PRESETS)
+  ) {
+    return { valid: false, error: `Settings has invalid province "${String(settings.province)}".` };
+  }
+  if (!isPlainObject(settings.taxConfig) || !isFiniteInRange(settings.taxConfig.totalRate, 0, 0.3)) {
+    return { valid: false, error: 'Settings must include a valid "taxConfig" with finite "totalRate" (0..0.30).' };
+  }
+  if (settings.taxConfig.province !== (settings.province as CanadianProvince)) {
+    return {
+      valid: false,
+      error: `Settings taxConfig.province ("${String(settings.taxConfig.province)}") does not match shop province ("${settings.province}").`,
+    };
+  }
+  if (
+    !isFiniteInRange(settings.taxConfig.gstRate, 0, 0.3) ||
+    !isFiniteInRange(settings.taxConfig.pstRate, 0, 0.3) ||
+    !isFiniteInRange(settings.taxConfig.hstRate, 0, 0.3) ||
+    !isFiniteInRange(settings.taxConfig.qstRate, 0, 0.3)
+  ) {
+    return { valid: false, error: 'Settings taxConfig component rates must be finite numbers in 0..0.30.' };
+  }
+  const tcSum =
+    (settings.taxConfig.gstRate as number) +
+    (settings.taxConfig.pstRate as number) +
+    (settings.taxConfig.hstRate as number) +
+    (settings.taxConfig.qstRate as number);
+  if (Math.abs(tcSum - (settings.taxConfig.totalRate as number)) > 1e-4) {
+    return {
+      valid: false,
+      error: `Settings taxConfig component sum (${tcSum.toFixed(5)}) does not match totalRate (${String(settings.taxConfig.totalRate)}).`,
+    };
   }
 
   // Required arrays present
@@ -406,8 +439,20 @@ export function validateAppState(rawInput: unknown): StateValidationResult {
     if (typeof po.status !== 'string' || !VALID_PO_STATUSES.has(po.status as PurchaseOrderStatus)) {
       return { valid: false, error: `PO ${po.poNumber}: invalid status "${String(po.status)}".` };
     }
-    if (!isFiniteInRange(po.taxRate, 0, 1)) {
+    if (!isFiniteInRange(po.taxRate, 0, 0.3)) {
       return { valid: false, error: `PO ${po.poNumber}: invalid taxRate (${String(po.taxRate)}).` };
+    }
+    if (po.taxConfig !== undefined) {
+      if (
+        !isPlainObject(po.taxConfig) ||
+        !isFiniteInRange(po.taxConfig.totalRate, 0, 0.3) ||
+        !isFiniteInRange(po.taxConfig.gstRate, 0, 0.3) ||
+        !isFiniteInRange(po.taxConfig.pstRate, 0, 0.3) ||
+        !isFiniteInRange(po.taxConfig.hstRate, 0, 0.3) ||
+        !isFiniteInRange(po.taxConfig.qstRate, 0, 0.3)
+      ) {
+        return { valid: false, error: `PO ${po.poNumber}: invalid taxConfig snapshot.` };
+      }
     }
     if (!Array.isArray(po.lines) || po.lines.length === 0) {
       return { valid: false, error: `PO ${po.poNumber}: lines must be a non-empty array.` };

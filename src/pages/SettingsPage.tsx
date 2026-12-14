@@ -140,7 +140,7 @@ export const SettingsPage: React.FC = () => {
             Shop Settings, Taxes & Access Control
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Configure Canadian provincial taxes (GST/HST/PST/QST), measurement units, multi-location bays, and role permissions.
+            Configure Canadian provincial taxes (GST/HST/PST/QST), measurement units, shop locations (single-location SKU assignment in Phase 1), and role permissions.
           </p>
         </div>
 

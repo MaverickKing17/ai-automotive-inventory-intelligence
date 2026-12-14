@@ -1,7 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ClipboardList, PackageCheck, Send, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ClipboardList, PackageCheck, Send, XCircle } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
-import { formatCad, formatDateCA } from '../data/canadianConfig';
+import { formatCad, formatDateCA, resolvePoTaxConfig } from '../data/canadianConfig';
 import { createUniqueId } from '../services/inventoryEngine';
 import { PurchaseOrder, PurchaseOrderStatus } from '../types/inventory';
 
@@ -20,7 +20,8 @@ const PO_STATUS_FILTERS: (PurchaseOrderStatus | 'ALL')[] = [
 ];
 
 export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreatePo }) => {
-  const { state, can, transitionPoStatus, receivePoQuantities } = useInventoryStore();
+  const { state, can, transitionPoStatus, cancelPoRemainder, receivePoQuantities } =
+    useInventoryStore();
   const [statusFilter, setStatusFilter] = useState<PurchaseOrderStatus | 'ALL'>('ALL');
   const [receivingPo, setReceivingPo] = useState<PurchaseOrder | null>(null);
   const [receiveInputs, setReceiveInputs] = useState<Record<string, string>>({});
@@ -60,12 +61,35 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
     }
   };
 
+  const handleCancelRemainder = (po: PurchaseOrder) => {
+    if (transitioningRef.current) return;
+    transitioningRef.current = true;
+    setPendingPoId(po.id);
+    try {
+      const res = cancelPoRemainder(po.id);
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({
+          type: 'ok',
+          text: `Cancelled ${res.cancelledUnits} unreceived unit(s) on ${po.poNumber} (${formatCad(
+            res.releasedValueCad
+          )} CAD pre-tax on-order released).`,
+        });
+      }
+    } finally {
+      transitioningRef.current = false;
+      setPendingPoId(null);
+    }
+  };
+
   const openReceiveModal = (po: PurchaseOrder) => {
     const initial: Record<string, string> = {};
     for (const line of po.lines) {
-      initial[line.id] = String(
-        Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6)
-      );
+      const prod = state.products.find((p) => p.id === line.productId);
+      const isArchived = prod?.status === 'Archived';
+      const remaining = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
+      initial[line.id] = isArchived ? '0' : String(remaining);
     }
     setReceiveInputs(initial);
     setReceiveError(null);
@@ -102,9 +126,13 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
         setFeedback({ type: 'ok', text: msg });
         return;
       }
+      const skippedText =
+        res.skippedArchivedSkus && res.skippedArchivedSkus.length > 0
+          ? ` (Archived SKU(s) skipped: ${res.skippedArchivedSkus.join(', ')}.)`
+          : '';
       setFeedback({
         type: 'ok',
-        text: `Received stock against ${receivingPo.poNumber} and posted PURCHASE_RECEIVED ledger entries.`,
+        text: `Received stock against ${receivingPo.poNumber} and posted PURCHASE_RECEIVED ledger entries.${skippedText}`,
       });
       setReceivingPo(null);
     } finally {
@@ -193,12 +221,26 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
       ) : (
         <div className="space-y-4">
           {filteredPos.map((po) => {
-            const subtotal = po.lines.reduce((s, l) => s + l.orderedQty * l.unitCostCad, 0);
-            const tax = subtotal * po.taxRate;
-            const total = subtotal + tax;
+            const subtotalCents = po.lines.reduce(
+              (s, l) => s + Math.round(l.orderedQty * l.unitCostCad * 100),
+              0
+            );
+            const taxCents = Math.round(subtotalCents * po.taxRate);
+            const subtotal = subtotalCents / 100;
+            const tax = taxCents / 100;
+            const total = (subtotalCents + taxCents) / 100;
+            const remainingPreTaxCents = po.lines.reduce(
+              (s, l) =>
+                s + Math.round(Math.max(0, l.orderedQty - l.receivedQty) * l.unitCostCad * 100),
+              0
+            );
+            const remainingTaxCents = Math.round(remainingPreTaxCents * po.taxRate);
+            const remainingPreTax = remainingPreTaxCents / 100;
+            const remainingTotal = (remainingPreTaxCents + remainingTaxCents) / 100;
+            const poTaxCfg = resolvePoTaxConfig(po, state.locations, state.settings.taxConfig);
             const supplier = state.suppliers.find((s) => s.id === po.supplierId);
             const belowMinimum =
-              po.status === 'Draft' &&
+              (po.status === 'Draft' || po.status === 'Approved') &&
               Boolean(supplier && supplier.minimumOrderCad > 0 && subtotal < supplier.minimumOrderCad);
 
             return (
@@ -309,15 +351,26 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                       </>
                     )}
                     {po.status === 'Partially Received' && (
-                      <button
-                        type="button"
-                        onClick={() => openReceiveModal(po)}
-                        disabled={!can('RECEIVE_PO')}
-                        className="px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <PackageCheck className="w-3.5 h-3.5" />
-                        Receive Stock
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openReceiveModal(po)}
+                          disabled={!can('RECEIVE_PO') || pendingPoId === po.id}
+                          className="px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <PackageCheck className="w-3.5 h-3.5" />
+                          Receive Stock
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCancelRemainder(po)}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
+                          className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          Cancel Remainder
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -363,10 +416,16 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-4 pt-2 text-xs border-t border-[#1E2532]">
-                  <div>
+                  <div className="space-y-1">
                     {belowMinimum && supplier && (
-                      <span className="text-amber-300">
+                      <span className="text-amber-300 block">
                         Below supplier minimum order ({formatCad(supplier.minimumOrderCad)} CAD)
+                      </span>
+                    )}
+                    {po.status === 'Partially Received' && (
+                      <span className="text-amber-300/90 font-mono block">
+                        Remaining Open Commitment: {formatCad(remainingPreTax)} pre-tax ·{' '}
+                        {formatCad(remainingTotal)} CAD incl. tax
                       </span>
                     )}
                   </div>
@@ -375,7 +434,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                       Subtotal: <strong className="text-slate-200">{formatCad(subtotal)}</strong>
                     </span>
                     <span className="text-slate-400">
-                      Tax ({(po.taxRate * 100).toFixed(2).replace(/\.00$/, '')}%):{' '}
+                      {poTaxCfg.label}:{' '}
                       <strong className="text-slate-200">{formatCad(tax)}</strong>
                     </span>
                     <span className="text-slate-300">
@@ -413,29 +472,51 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                   {receiveNotice}
                 </div>
               )}
+              {receivingPo.lines.some((line) => {
+                const rem = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
+                const prod = state.products.find((p) => p.id === line.productId);
+                return rem > 0 && prod?.status === 'Archived';
+              }) && (
+                <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    One or more remaining lines belong to an archived SKU and will be skipped (0
+                    receivable). Other non-archived lines can still be received normally.
+                  </span>
+                </div>
+              )}
               <div className="divide-y divide-[#222936] border border-[#222936] rounded-md">
                 {receivingPo.lines.map((line) => {
                   const remaining = Math.max(
                     0,
                     Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6
                   );
+                  const prod = state.products.find((p) => p.id === line.productId);
+                  const isArchived = prod?.status === 'Archived';
                   return (
                     <div
                       key={line.id}
                       className="p-3 flex items-center justify-between gap-4 bg-[#0D1117]"
                     >
                       <div className="min-w-0">
-                        <div className="font-mono text-xs text-cyan-400">{line.sku}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs text-cyan-400">{line.sku}</span>
+                          {isArchived && remaining > 0 && (
+                            <span className="text-[11px] font-medium text-amber-300">
+                              Archived SKU — skipped
+                            </span>
+                          )}
+                        </div>
                         <div className="text-xs text-slate-200 truncate">{line.productName}</div>
                         <div className="text-[11px] text-slate-500 font-mono">
                           Ordered {line.orderedQty} · Already received {line.receivedQty} · Remaining{' '}
-                          {remaining}
+                          {remaining} · Cost {formatCad(line.unitCostCad)}
                         </div>
                       </div>
                       <input
                         type="number"
                         step="any"
-                        disabled={remaining === 0}
+                        disabled={remaining === 0 || isArchived}
                         value={receiveInputs[line.id] ?? '0'}
                         onChange={(e) =>
                           setReceiveInputs({
