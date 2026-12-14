@@ -1,13 +1,23 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { canPerformAction, PermissionAction } from '../data/canadianConfig';
 import { createDemoState } from '../data/demoData';
+import { downloadTextFile } from '../services/csvUtils';
 import {
   applyStockMovement,
   getAvailableQuantity,
   getQuantityOnOrder,
   isDiscreteUnit,
+  MAX_COST_CAD,
+  MAX_QUANTITY,
   RecordMovementInput,
 } from '../services/inventoryEngine';
+import {
+  BACKUP_STORAGE_KEY,
+  backupCorruptRawState,
+  parseAndValidateStoredState,
+  persistStateToStorage,
+  STORAGE_KEY,
+} from '../services/statePersistence';
 import {
   AppState,
   Product,
@@ -49,23 +59,30 @@ export function validateProductValues(
   | { valid: false; error: string; fieldErrors: Partial<Record<ProductNumericField, string>> } {
   const fieldErrors: Partial<Record<ProductNumericField, string>> = {};
 
-  const checkNonNeg = (key: ProductNumericField, label: string) => {
+  const checkCap = (
+    key: ProductNumericField,
+    label: string,
+    max: number,
+    unitLabel: string
+  ) => {
     const val = values[key];
     if (!Number.isFinite(val) || Number.isNaN(val)) {
       fieldErrors[key] = `${label} must be a valid number.`;
     } else if (val < 0) {
       fieldErrors[key] = `${label} cannot be negative.`;
+    } else if (val > max) {
+      fieldErrors[key] = `${label} cannot exceed ${max.toLocaleString('en-CA')}${unitLabel}.`;
     }
   };
 
-  checkNonNeg('quantityOnHand', 'Quantity on hand');
-  checkNonNeg('reservedQuantity', 'Reserved quantity');
-  checkNonNeg('minStockThreshold', 'Minimum threshold');
-  checkNonNeg('reorderPoint', 'Reorder point');
-  checkNonNeg('safetyStockLevel', 'Safety stock');
-  checkNonNeg('maxStockLevel', 'Max stock level');
-  checkNonNeg('purchaseCostCad', 'Purchase cost (CAD)');
-  checkNonNeg('sellingPriceCad', 'Selling price (CAD)');
+  checkCap('quantityOnHand', 'Quantity on hand', MAX_QUANTITY, '');
+  checkCap('reservedQuantity', 'Reserved quantity', MAX_QUANTITY, '');
+  checkCap('minStockThreshold', 'Minimum threshold', MAX_QUANTITY, '');
+  checkCap('reorderPoint', 'Reorder point', MAX_QUANTITY, '');
+  checkCap('safetyStockLevel', 'Safety stock', MAX_QUANTITY, '');
+  checkCap('maxStockLevel', 'Max stock level', MAX_QUANTITY, '');
+  checkCap('purchaseCostCad', 'Purchase cost (CAD)', MAX_COST_CAD, ' CAD');
+  checkCap('sellingPriceCad', 'Selling price (CAD)', MAX_COST_CAD, ' CAD');
 
   if (!fieldErrors.quantityOnHand && !fieldErrors.reservedQuantity) {
     if (values.reservedQuantity > values.quantityOnHand) {
@@ -98,7 +115,11 @@ export function validateProductValues(
   return { valid: true };
 }
 
-const STORAGE_KEY = 'bayledger_prototype_state_v1';
+export interface StorageRecoveryInfo {
+  error: string;
+  backupKey: string;
+  rawPayload: string;
+}
 
 export interface CreateProductInput {
   name: string;
@@ -137,6 +158,9 @@ interface InventoryContextValue {
   state: AppState;
   activeUser: ShopUser;
   visibleProducts: Product[];
+  storageError: string | null;
+  crossTabConflict: boolean;
+  recoveryInfo: StorageRecoveryInfo | null;
   can: (action: PermissionAction) => boolean;
   setActiveUser: (userId: string) => void;
   setActiveLocation: (locationId: string) => void;
@@ -152,37 +176,138 @@ interface InventoryContextValue {
   updateSettings: (patch: Partial<ShopSettings>) => { ok: true } | { ok: false; error: string };
   addLocation: (loc: Omit<ShopLocation, 'id' | 'shopId'>) => { ok: true } | { ok: false; error: string };
   resetDemoData: () => { ok: true } | { ok: false; error: string };
+  retryStorageSave: () => { ok: true } | { ok: false; error: string };
+  reloadFromStorage: () => { ok: true } | { ok: false; error: string };
+  recoverResetToDemo: () => { ok: true } | { ok: false; error: string };
+  exportRawRecoveryState: () => void;
   getOnOrderQty: (productId: string) => number;
   getAvailableQty: (product: Product) => number;
 }
 
 const InventoryContext = createContext<InventoryContextValue | null>(null);
 
-function loadInitialState(): AppState {
+interface BootLoadResult {
+  state: AppState;
+  lastWrittenRaw: string | null;
+  storageError: string | null;
+  recoveryInfo: StorageRecoveryInfo | null;
+}
+
+function loadInitialBootState(): BootLoadResult {
+  let raw: string | null = null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as AppState;
-      if (parsed && Array.isArray(parsed.products) && parsed.settings?.shopId) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fall back cleanly to deterministic demo dataset
+    raw = window.localStorage.getItem(STORAGE_KEY);
+  } catch (err) {
+    const detail = err instanceof Error && err.message ? err.message : 'storage unavailable';
+    return {
+      state: createDemoState(),
+      lastWrittenRaw: null,
+      storageError: `Changes not saved — storage full/unavailable (${detail}).`,
+      recoveryInfo: null,
+    };
   }
-  return createDemoState();
+
+  if (raw === null) {
+    const fresh = createDemoState();
+    const saveRes = persistStateToStorage(fresh);
+    return {
+      state: fresh,
+      lastWrittenRaw: saveRes.ok ? saveRes.serialized : null,
+      storageError: saveRes.ok ? null : saveRes.error,
+      recoveryInfo: null,
+    };
+  }
+
+  const validation = parseAndValidateStoredState(raw);
+  if (!validation.valid) {
+    backupCorruptRawState(raw);
+    return {
+      state: createDemoState(),
+      lastWrittenRaw: null,
+      storageError: null,
+      recoveryInfo: {
+        error: validation.error,
+        backupKey: BACKUP_STORAGE_KEY,
+        rawPayload: raw,
+      },
+    };
+  }
+
+  return {
+    state: validation.state,
+    lastWrittenRaw: raw,
+    storageError: null,
+    recoveryInfo: null,
+  };
 }
 
 export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<AppState>(loadInitialState);
+  const [initialBoot] = useState<BootLoadResult>(loadInitialBootState);
+  const [state, setState] = useState<AppState>(initialBoot.state);
+  const [storageError, setStorageError] = useState<string | null>(initialBoot.storageError);
+  const [crossTabConflict, setCrossTabConflict] = useState<boolean>(false);
+  const [recoveryInfo, setRecoveryInfo] = useState<StorageRecoveryInfo | null>(
+    initialBoot.recoveryInfo
+  );
+
+  const stateRef = useRef<AppState>(initialBoot.state);
+  const lastWrittenRawRef = useRef<string | null>(initialBoot.lastWrittenRaw);
+  const crossTabConflictRef = useRef<boolean>(false);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore quota errors in restricted storage environments
-    }
-  }, [state]);
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== null && e.key !== STORAGE_KEY) return;
+      if (e.newValue !== null && e.newValue === lastWrittenRawRef.current) return;
+      crossTabConflictRef.current = true;
+      setCrossTabConflict(true);
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
+
+  const commitState = useCallback(
+    (buildNext: AppState | ((prev: AppState) => AppState)): { ok: true; state: AppState } | { ok: false; error: string } => {
+      if (crossTabConflictRef.current) {
+        return {
+          ok: false,
+          error:
+            'Changes not saved — another browser tab updated the ledger. Reload the latest saved data before saving.',
+        };
+      }
+
+      if (lastWrittenRawRef.current !== null) {
+        try {
+          const currentStored = window.localStorage.getItem(STORAGE_KEY);
+          if (currentStored !== null && currentStored !== lastWrittenRawRef.current) {
+            crossTabConflictRef.current = true;
+            setCrossTabConflict(true);
+            return {
+              ok: false,
+              error:
+                'Changes not saved — another browser tab updated the ledger. Reload the latest saved data before saving.',
+            };
+          }
+        } catch {
+          // Proceed to persistStateToStorage which surfaces exact storage error
+        }
+      }
+
+      const prev = stateRef.current;
+      const nextState = typeof buildNext === 'function' ? buildNext(prev) : buildNext;
+      const saveRes = persistStateToStorage(nextState);
+      if (!saveRes.ok) {
+        setStorageError(saveRes.error);
+        return { ok: false, error: saveRes.error };
+      }
+
+      lastWrittenRawRef.current = saveRes.serialized;
+      stateRef.current = nextState;
+      setStorageError(null);
+      setState(nextState);
+      return { ok: true, state: nextState };
+    },
+    []
+  );
 
   const activeUser = useMemo(
     () => state.users.find((u) => u.id === state.activeUserId) ?? state.users[0],
@@ -199,13 +324,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeUser.role]
   );
 
-  const setActiveUser = useCallback((userId: string) => {
-    setState((prev) => ({ ...prev, activeUserId: userId }));
-  }, []);
+  const setActiveUser = useCallback(
+    (userId: string) => {
+      commitState((prev) => ({ ...prev, activeUserId: userId }));
+    },
+    [commitState]
+  );
 
-  const setActiveLocation = useCallback((locationId: string) => {
-    setState((prev) => ({ ...prev, activeLocationId: locationId }));
-  }, []);
+  const setActiveLocation = useCallback(
+    (locationId: string) => {
+      commitState((prev) => ({ ...prev, activeLocationId: locationId }));
+    },
+    [commitState]
+  );
 
   const addProduct = useCallback(
     (input: CreateProductInput) => {
@@ -288,16 +419,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ]
           : [];
 
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         products: [newProduct, ...prev.products],
         movements: [...initialMovements, ...prev.movements],
         auditLogs: [auditEntry, ...prev.auditLogs],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
 
       return { ok: true as const, product: newProduct };
     },
-    [activeUser, can, state.products, state.settings.isDemoDataset, state.settings.shopId]
+    [activeUser, can, commitState, state.products, state.settings.isDemoDataset, state.settings.shopId]
   );
 
   const updateProduct = useCallback(
@@ -336,8 +470,19 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false as const, error: validation.error };
       }
 
+      const nextUnit = patch.unitOfMeasure ?? existing.unitOfMeasure;
+      if (
+        isDiscreteUnit(nextUnit) &&
+        (!Number.isInteger(existing.quantityOnHand) || !Number.isInteger(existing.reservedQuantity))
+      ) {
+        return {
+          ok: false as const,
+          error: `Cannot switch unit to "${nextUnit}" while fractional on-hand or reserved quantities remain.`,
+        };
+      }
+
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         products: prev.products.map((p) =>
           p.id === id
@@ -367,9 +512,12 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
       return { ok: true as const };
     },
-    [activeUser, can, state.products]
+    [activeUser, can, commitState, state.products]
   );
 
   const archiveProduct = useCallback(
@@ -382,7 +530,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const nextStatus = existing.status === 'Archived' ? 'Active' : 'Archived';
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         products: prev.products.map((p) =>
           p.id === id ? { ...p, status: nextStatus, updatedAt: nowIso } : p
@@ -403,9 +551,12 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
       return { ok: true as const };
     },
-    [activeUser, can, state.products]
+    [activeUser, can, commitState, state.products]
   );
 
   const importProductsBatch = useCallback(
@@ -426,6 +577,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const validation = validateProductValues(item);
         if (!validation.valid) {
           return { ok: false as const, error: `SKU ${sku}: ${validation.error}` };
+        }
+        if (
+          isDiscreteUnit(item.unitOfMeasure) &&
+          (!Number.isInteger(item.quantityOnHand) || !Number.isInteger(item.reservedQuantity))
+        ) {
+          return {
+            ok: false as const,
+            error: `SKU ${sku}: Quantities for "${item.unitOfMeasure}" must be whole numbers.`,
+          };
         }
         if (existingSkus.has(sku)) continue;
         existingSkus.add(sku);
@@ -466,7 +626,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         products: [...newProducts, ...prev.products],
         movements: [...openingMovements, ...prev.movements],
@@ -486,10 +646,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
 
       return { ok: true as const, count: newProducts.length };
     },
-    [activeUser, can, state.products]
+    [activeUser, can, commitState, state.products]
   );
 
   const recordMovement = useCallback(
@@ -507,14 +670,17 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       }
 
-      const result = applyStockMovement(state, input);
+      const result = applyStockMovement(stateRef.current, input);
       if ('error' in result) {
         return { ok: false as const, error: result.error };
       }
-      setState(result.nextState);
+      const saveRes = commitState(result.nextState);
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
       return { ok: true as const };
     },
-    [activeUser.role, can, state]
+    [activeUser.role, can, commitState]
   );
 
   const generateNextPoNumber = useCallback((purchaseOrders: PurchaseOrder[]): string => {
@@ -608,10 +774,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           };
         }
 
-        if (!Number.isFinite(l.orderedQty) || Number.isNaN(l.orderedQty) || l.orderedQty <= 0) {
+        if (
+          !Number.isFinite(l.orderedQty) ||
+          Number.isNaN(l.orderedQty) ||
+          l.orderedQty <= 0 ||
+          l.orderedQty > MAX_QUANTITY
+        ) {
           return {
             ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Order quantity must be greater than 0.`,
+            error: `Line ${lineNum} (${prod.sku}): Order quantity must be > 0 and <= ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
           };
         }
         if (isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(l.orderedQty)) {
@@ -621,10 +792,21 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           };
         }
 
-        if (!Number.isFinite(l.unitCostCad) || Number.isNaN(l.unitCostCad) || l.unitCostCad < 0) {
+        if (
+          !Number.isFinite(l.unitCostCad) ||
+          Number.isNaN(l.unitCostCad) ||
+          l.unitCostCad < 0 ||
+          l.unitCostCad > MAX_COST_CAD
+        ) {
           return {
             ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Unit cost (CAD) cannot be negative or invalid.`,
+            error: `Line ${lineNum} (${prod.sku}): Unit cost (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
+          };
+        }
+        if (!Number.isFinite(l.orderedQty * l.unitCostCad)) {
+          return {
+            ok: false as const,
+            error: `Line ${lineNum} (${prod.sku}): Line subtotal overflows finite currency range.`,
           };
         }
 
@@ -659,7 +841,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isDemoData: state.settings.isDemoDataset,
       };
 
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         purchaseOrders: [po, ...prev.purchaseOrders],
         auditLogs: [
@@ -678,12 +860,16 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
 
       return { ok: true as const, po };
     },
     [
       activeUser,
       can,
+      commitState,
       generateNextPoNumber,
       state.locations,
       state.products,
@@ -729,7 +915,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         purchaseOrders: prev.purchaseOrders.map((p) => {
           if (p.id !== poId) return p;
@@ -757,10 +943,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
 
       return { ok: true as const };
     },
-    [activeUser, can, state.purchaseOrders]
+    [activeUser, can, commitState, state.purchaseOrders]
   );
 
   const receivePoQuantities = useCallback(
@@ -797,6 +986,12 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return {
             ok: false as const,
             error: `Receiving quantity for SKU ${line.sku} cannot be negative.`,
+          };
+        }
+        if (rawQty > MAX_QUANTITY) {
+          return {
+            ok: false as const,
+            error: `Receiving quantity for SKU ${line.sku} cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
           };
         }
         if (rawQty > remaining) {
@@ -876,7 +1071,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
       const nowIso = new Date().toISOString();
 
-      setState({
+      const saveRes = commitState({
         ...workingState,
         purchaseOrders: workingState.purchaseOrders.map((p) =>
           p.id === poId
@@ -904,10 +1099,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...workingState.auditLogs,
         ],
       });
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
 
       return { ok: true as const };
     },
-    [activeUser, can, state]
+    [activeUser, can, commitState, state]
   );
 
   const addOrUpdateSupplier = useCallback(
@@ -933,10 +1131,15 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         };
       }
       const minOrder = supplierInput.minimumOrderCad;
-      if (!Number.isFinite(minOrder) || Number.isNaN(minOrder) || minOrder < 0) {
+      if (
+        !Number.isFinite(minOrder) ||
+        Number.isNaN(minOrder) ||
+        minOrder < 0 ||
+        minOrder > MAX_COST_CAD
+      ) {
         return {
           ok: false as const,
-          error: 'Minimum order (CAD) must be a valid non-negative number.',
+          error: `Minimum order (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
         };
       }
       if (supplierInput.id && !state.suppliers.some((s) => s.id === supplierInput.id)) {
@@ -951,7 +1154,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
       const nowIso = new Date().toISOString();
       if (normalizedInput.id) {
-        setState((prev) => ({
+        const saveRes = commitState((prev) => ({
           ...prev,
           suppliers: prev.suppliers.map((s) =>
             s.id === normalizedInput.id ? { ...s, ...normalizedInput } : s
@@ -972,6 +1175,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...prev.auditLogs,
           ],
         }));
+        if (!saveRes.ok) {
+          return { ok: false as const, error: saveRes.error };
+        }
       } else {
         const newSup: Supplier = {
           ...normalizedInput,
@@ -979,7 +1185,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           shopId: state.settings.shopId,
           isDemoData: state.settings.isDemoDataset,
         };
-        setState((prev) => ({
+        const saveRes = commitState((prev) => ({
           ...prev,
           suppliers: [newSup, ...prev.suppliers],
           auditLogs: [
@@ -998,10 +1204,13 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...prev.auditLogs,
           ],
         }));
+        if (!saveRes.ok) {
+          return { ok: false as const, error: saveRes.error };
+        }
       }
       return { ok: true as const };
     },
-    [activeUser, can, state.settings.isDemoDataset, state.settings.shopId, state.suppliers]
+    [activeUser, can, commitState, state.settings.isDemoDataset, state.settings.shopId, state.suppliers]
   );
 
   const updateSettings = useCallback(
@@ -1010,7 +1219,7 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { ok: false as const, error: `Role "${activeUser.role}" cannot modify shop configuration.` };
       }
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         settings: { ...prev.settings, ...patch },
         auditLogs: [
@@ -1029,9 +1238,12 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...prev.auditLogs,
         ],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
       return { ok: true as const };
     },
-    [activeUser, can]
+    [activeUser, can, commitState]
   );
 
   const addLocation = useCallback(
@@ -1039,18 +1251,24 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!can('EDIT_SETTINGS')) {
         return { ok: false as const, error: `Role "${activeUser.role}" cannot add shop locations.` };
       }
+      if (!loc.name.trim() || !loc.code.trim()) {
+        return { ok: false as const, error: 'Location name and code are required.' };
+      }
       const newLoc: ShopLocation = {
         ...loc,
         id: `loc-${Date.now()}`,
         shopId: state.settings.shopId,
       };
-      setState((prev) => ({
+      const saveRes = commitState((prev) => ({
         ...prev,
         locations: [...prev.locations, newLoc],
       }));
+      if (!saveRes.ok) {
+        return { ok: false as const, error: saveRes.error };
+      }
       return { ok: true as const };
     },
-    [activeUser.role, can, state.settings.shopId]
+    [activeUser.role, can, commitState, state.settings.shopId]
   );
 
   const resetDemoData = useCallback(() => {
@@ -1061,9 +1279,115 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
     const fresh = createDemoState();
+    const saveRes = commitState(fresh);
+    if (!saveRes.ok) {
+      return { ok: false as const, error: saveRes.error };
+    }
+    return { ok: true as const };
+  }, [activeUser.role, can, commitState]);
+
+  const retryStorageSave = useCallback(() => {
+    if (crossTabConflictRef.current) {
+      return {
+        ok: false as const,
+        error:
+          'Changes not saved — another browser tab updated the ledger. Reload latest data first.',
+      };
+    }
+    const saveRes = persistStateToStorage(stateRef.current);
+    if (!saveRes.ok) {
+      setStorageError(saveRes.error);
+      return { ok: false as const, error: saveRes.error };
+    }
+    lastWrittenRawRef.current = saveRes.serialized;
+    setStorageError(null);
+    return { ok: true as const };
+  }, []);
+
+  const reloadFromStorage = useCallback(() => {
+    let raw: string | null = null;
+    try {
+      raw = window.localStorage.getItem(STORAGE_KEY);
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'storage unavailable';
+      const msg = `Changes not saved — storage full/unavailable (${detail}).`;
+      setStorageError(msg);
+      return { ok: false as const, error: msg };
+    }
+
+    if (raw === null) {
+      const fresh = createDemoState();
+      const saveRes = persistStateToStorage(fresh);
+      lastWrittenRawRef.current = saveRes.ok ? saveRes.serialized : null;
+      stateRef.current = fresh;
+      crossTabConflictRef.current = false;
+      setCrossTabConflict(false);
+      setRecoveryInfo(null);
+      setStorageError(saveRes.ok ? null : saveRes.error);
+      setState(fresh);
+      return saveRes.ok
+        ? { ok: true as const }
+        : { ok: false as const, error: saveRes.error };
+    }
+
+    const validation = parseAndValidateStoredState(raw);
+    if (!validation.valid) {
+      backupCorruptRawState(raw);
+      crossTabConflictRef.current = false;
+      setCrossTabConflict(false);
+      setRecoveryInfo({
+        error: validation.error,
+        backupKey: BACKUP_STORAGE_KEY,
+        rawPayload: raw,
+      });
+      return { ok: false as const, error: validation.error };
+    }
+
+    lastWrittenRawRef.current = raw;
+    stateRef.current = validation.state;
+    crossTabConflictRef.current = false;
+    setCrossTabConflict(false);
+    setRecoveryInfo(null);
+    setStorageError(null);
+    setState(validation.state);
+    return { ok: true as const };
+  }, []);
+
+  const recoverResetToDemo = useCallback(() => {
+    const fresh = createDemoState();
+    const saveRes = persistStateToStorage(fresh);
+    if (!saveRes.ok) {
+      setStorageError(saveRes.error);
+      return { ok: false as const, error: saveRes.error };
+    }
+    lastWrittenRawRef.current = saveRes.serialized;
+    stateRef.current = fresh;
+    crossTabConflictRef.current = false;
+    setCrossTabConflict(false);
+    setRecoveryInfo(null);
+    setStorageError(null);
     setState(fresh);
     return { ok: true as const };
-  }, [activeUser.role, can]);
+  }, []);
+
+  const exportRawRecoveryState = useCallback(() => {
+    let raw = recoveryInfo?.rawPayload ?? '';
+    if (!raw) {
+      try {
+        raw =
+          window.localStorage.getItem(BACKUP_STORAGE_KEY) ??
+          window.localStorage.getItem(STORAGE_KEY) ??
+          JSON.stringify(stateRef.current, null, 2);
+      } catch {
+        raw = JSON.stringify(stateRef.current, null, 2);
+      }
+    }
+    downloadTextFile(
+      'bayledger-state-backup.json',
+      raw,
+      'application/json;charset=utf-8;'
+    );
+  }, [recoveryInfo]);
 
   const getOnOrderQty = useCallback(
     (productId: string) => getQuantityOnOrder(productId, state.purchaseOrders),
@@ -1077,6 +1401,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       state,
       activeUser,
       visibleProducts,
+      storageError,
+      crossTabConflict,
+      recoveryInfo,
       can,
       setActiveUser,
       setActiveLocation,
@@ -1092,6 +1419,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateSettings,
       addLocation,
       resetDemoData,
+      retryStorageSave,
+      reloadFromStorage,
+      recoverResetToDemo,
+      exportRawRecoveryState,
       getOnOrderQty,
       getAvailableQty,
     }),
@@ -1099,6 +1430,9 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       state,
       activeUser,
       visibleProducts,
+      storageError,
+      crossTabConflict,
+      recoveryInfo,
       can,
       setActiveUser,
       setActiveLocation,
@@ -1114,6 +1448,10 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updateSettings,
       addLocation,
       resetDemoData,
+      retryStorageSave,
+      reloadFromStorage,
+      recoverResetToDemo,
+      exportRawRecoveryState,
       getOnOrderQty,
       getAvailableQty,
     ]

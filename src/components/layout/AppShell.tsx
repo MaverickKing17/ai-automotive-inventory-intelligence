@@ -10,6 +10,7 @@ import {
   Menu,
   PackagePlus,
   Plus,
+  RefreshCw,
   Settings,
   ShoppingCart,
   SlidersHorizontal,
@@ -53,7 +54,16 @@ export const AppShell: React.FC<AppShellProps> = ({
   onOpenCreatePo,
   children,
 }) => {
-  const { state, activeUser, setActiveLocation, can } = useInventoryStore();
+  const {
+    state,
+    activeUser,
+    setActiveLocation,
+    can,
+    storageError,
+    crossTabConflict,
+    retryStorageSave,
+    reloadFromStorage,
+  } = useInventoryStore();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeNav)?.label ?? 'Overview';
@@ -261,6 +271,52 @@ export const AppShell: React.FC<AppShellProps> = ({
             </button>
           </div>
         </div>
+
+        {(storageError || crossTabConflict) && (
+          <div className="px-4 sm:px-6 pt-3 space-y-2 max-w-[1440px] w-full mx-auto">
+            {crossTabConflict && (
+              <div
+                role="alert"
+                className="px-4 py-3 rounded-md bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    Another browser tab updated BayLedger inventory data. Saves are paused to prevent silently overwriting changes in the other tab.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => reloadFromStorage()}
+                  className="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-semibold hover:bg-amber-400 inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reload Latest Data
+                </button>
+              </div>
+            )}
+
+            {storageError && (
+              <div
+                role="alert"
+                className="px-4 py-3 rounded-md bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{storageError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => retryStorageSave()}
+                  className="px-3 py-1.5 rounded border border-rose-400/50 bg-rose-500/20 text-rose-100 font-semibold hover:bg-rose-500/30 inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry Save
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">{children}</main>
         <SiteFooter onNavigate={onNavigate} />

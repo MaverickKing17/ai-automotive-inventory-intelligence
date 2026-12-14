@@ -1997,6 +1997,7 @@ export function createDemoState(): AppState {
   ];
 
   return {
+    schemaVersion: 1,
     settings: {
       shopId,
       shopName: 'North York Precision Auto Care',

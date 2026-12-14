@@ -17,6 +17,8 @@ import {
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export const STATIC_REPLENISHMENT_CAP = 100;
+export const MAX_QUANTITY = 1_000_000;
+export const MAX_COST_CAD = 10_000_000;
 
 const DISCRETE_UNITS: ReadonlySet<UnitOfMeasure> = new Set([
   'Each',
@@ -1466,15 +1468,17 @@ export function previewStockMovement(
   const discreteUnit = isDiscreteUnit(product.unitOfMeasure);
 
   const invalidQty = !Number.isFinite(input.quantity) || Number.isNaN(input.quantity) || input.quantity <= 0;
+  const exceedsQtyCap = !invalidQty && input.quantity > MAX_QUANTITY;
   const rawRelease = input.releaseReserved === undefined ? 0 : input.releaseReserved;
   const invalidRelease = !Number.isFinite(rawRelease) || Number.isNaN(rawRelease) || rawRelease < 0;
+  const exceedsReleaseCap = !invalidRelease && rawRelease > MAX_QUANTITY;
   const fractionalQtyError =
-    !invalidQty && discreteUnit && !Number.isInteger(input.quantity);
+    !invalidQty && !exceedsQtyCap && discreteUnit && !Number.isInteger(input.quantity);
   const fractionalReleaseError =
-    !invalidRelease && rawRelease > 0 && discreteUnit && !Number.isInteger(rawRelease);
+    !invalidRelease && !exceedsReleaseCap && rawRelease > 0 && discreteUnit && !Number.isInteger(rawRelease);
 
   let delta = 0;
-  if (!invalidQty) {
+  if (!invalidQty && !exceedsQtyCap) {
     if (input.type === 'PURCHASE_RECEIVED' || input.type === 'CUSTOMER_RETURN') {
       delta = input.quantity;
     } else if (
@@ -1491,11 +1495,11 @@ export function previewStockMovement(
   const cleanFloat = (n: number) => Math.round(n * 1e6) / 1e6;
   const newOnHand = cleanFloat(previousOnHand + delta);
   let newReserved = previousReserved;
-  if (!invalidQty && input.type === 'STOCK_RESERVATION') {
+  if (!invalidQty && !exceedsQtyCap && input.type === 'STOCK_RESERVATION') {
     newReserved = cleanFloat(previousReserved + input.quantity);
-  } else if (!invalidQty && input.type === 'RESERVATION_RELEASE') {
+  } else if (!invalidQty && !exceedsQtyCap && input.type === 'RESERVATION_RELEASE') {
     newReserved = cleanFloat(previousReserved - input.quantity);
-  } else if (!invalidRelease && delta < 0) {
+  } else if (!invalidRelease && !exceedsReleaseCap && delta < 0) {
     newReserved = cleanFloat(previousReserved - rawRelease);
   }
 
@@ -1505,13 +1509,19 @@ export function previewStockMovement(
   if (product.status === 'Archived') {
     error = 'Cannot record stock movements against an archived SKU.';
   } else if (invalidQty) {
-    error = 'Movement quantity must be greater than zero.';
+    error = 'Movement quantity must be a valid finite number greater than zero.';
+  } else if (exceedsQtyCap) {
+    error = `Movement quantity cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`;
   } else if (fractionalQtyError) {
     error = `Quantity for unit "${product.unitOfMeasure}" must be a whole number (received ${input.quantity}).`;
   } else if (invalidRelease) {
     error = 'Reserved release quantity cannot be negative or invalid.';
+  } else if (exceedsReleaseCap) {
+    error = `Reserved release quantity cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`;
   } else if (fractionalReleaseError) {
     error = `Released reserved quantity for unit "${product.unitOfMeasure}" must be a whole number (received ${rawRelease}).`;
+  } else if (newOnHand > MAX_QUANTITY || newReserved > MAX_QUANTITY) {
+    error = `Resulting stock quantity cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`;
   } else if (
     (input.type === 'STOCK_RESERVATION' || input.type === 'RESERVATION_RELEASE') &&
     rawRelease > 0

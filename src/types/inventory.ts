@@ -335,6 +335,7 @@ export interface ReplenishmentRecommendation {
 }
 
 export interface AppState {
+  schemaVersion?: number;
   settings: ShopSettings;
   locations: ShopLocation[];
   users: ShopUser[];

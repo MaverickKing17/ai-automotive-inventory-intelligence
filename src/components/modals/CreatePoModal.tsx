@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
 import { formatCad } from '../../data/canadianConfig';
+import { MAX_COST_CAD, MAX_QUANTITY } from '../../services/inventoryEngine';
 import { PurchaseOrder } from '../../types/inventory';
 
 export interface DraftPoLineSeed {
@@ -111,7 +112,16 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   const subtotal = lines.reduce((s, l) => {
     const qty = parseStrictNumber(l.orderedQty);
     const cost = parseStrictNumber(l.unitCostCad);
-    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) return s;
+    if (
+      !Number.isFinite(qty) ||
+      qty <= 0 ||
+      qty > MAX_QUANTITY ||
+      !Number.isFinite(cost) ||
+      cost < 0 ||
+      cost > MAX_COST_CAD
+    ) {
+      return s;
+    }
     return s + qty * cost;
   }, 0);
   const taxAmount = subtotal * state.settings.taxConfig.totalRate;
@@ -268,7 +278,12 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
                 const qtyNum = parseStrictNumber(line.orderedQty);
                 const costNum = parseStrictNumber(line.unitCostCad);
                 const lineSubtotal =
-                  Number.isFinite(qtyNum) && qtyNum > 0 && Number.isFinite(costNum) && costNum >= 0
+                  Number.isFinite(qtyNum) &&
+                  qtyNum > 0 &&
+                  qtyNum <= MAX_QUANTITY &&
+                  Number.isFinite(costNum) &&
+                  costNum >= 0 &&
+                  costNum <= MAX_COST_CAD
                     ? qtyNum * costNum
                     : 0;
                 return (

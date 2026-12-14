@@ -1,4 +1,5 @@
 import { PartCategory, Product, Supplier, UnitOfMeasure } from '../types/inventory';
+import { isDiscreteUnit, MAX_COST_CAD, MAX_QUANTITY } from './inventoryEngine';
 
 const VALID_CATEGORIES: PartCategory[] = [
   'Filters',
@@ -179,31 +180,42 @@ export function parseProductsCsv(
     }
 
     const rowErrors: string[] = [];
-    const parseNonNegative = (key: string, label: string, defaultWhenBlank: number): number => {
+    const parseNonNegative = (
+      key: string,
+      label: string,
+      defaultWhenBlank: number,
+      maxAllowed: number
+    ): number => {
       const i = idx(key);
       if (i === -1) return defaultWhenBlank;
       const raw = (i < cols.length ? cols[i] : '').trim();
       if (raw === '') return defaultWhenBlank;
       const parsedVal = Number(raw);
       if (!Number.isFinite(parsedVal) || Number.isNaN(parsedVal)) {
-        rowErrors.push(`Row ${rowNumber} (${sku.toUpperCase()}): ${label} ("${raw}") is not a valid number.`);
+        rowErrors.push(`Row ${rowNumber} (${sku.toUpperCase()}): ${label} ("${raw}") is not a valid finite number.`);
         return NaN;
       }
       if (parsedVal < 0) {
         rowErrors.push(`Row ${rowNumber} (${sku.toUpperCase()}): ${label} (${parsedVal}) cannot be negative.`);
         return NaN;
       }
+      if (parsedVal > maxAllowed) {
+        rowErrors.push(
+          `Row ${rowNumber} (${sku.toUpperCase()}): ${label} (${parsedVal}) cannot exceed ${maxAllowed.toLocaleString('en-CA')}.`
+        );
+        return NaN;
+      }
       return parsedVal;
     };
 
-    const quantityOnHand = parseNonNegative('quantityonhand', 'QuantityOnHand', 0);
-    const reservedQuantity = parseNonNegative('reservedquantity', 'ReservedQuantity', 0);
-    const minStockThreshold = parseNonNegative('minstockthreshold', 'MinStockThreshold', 4);
-    const reorderPoint = parseNonNegative('reorderpoint', 'ReorderPoint', 8);
-    const safetyStockLevel = parseNonNegative('safetystocklevel', 'SafetyStockLevel', 4);
-    const maxStockLevel = parseNonNegative('maxstocklevel', 'MaxStockLevel', 24);
-    const purchaseCostCad = parseNonNegative('purchasecostcad', 'PurchaseCostCAD', 0);
-    const sellingPriceCad = parseNonNegative('sellingpricecad', 'SellingPriceCAD', 0);
+    const quantityOnHand = parseNonNegative('quantityonhand', 'QuantityOnHand', 0, MAX_QUANTITY);
+    const reservedQuantity = parseNonNegative('reservedquantity', 'ReservedQuantity', 0, MAX_QUANTITY);
+    const minStockThreshold = parseNonNegative('minstockthreshold', 'MinStockThreshold', 4, MAX_QUANTITY);
+    const reorderPoint = parseNonNegative('reorderpoint', 'ReorderPoint', 8, MAX_QUANTITY);
+    const safetyStockLevel = parseNonNegative('safetystocklevel', 'SafetyStockLevel', 4, MAX_QUANTITY);
+    const maxStockLevel = parseNonNegative('maxstocklevel', 'MaxStockLevel', 24, MAX_QUANTITY);
+    const purchaseCostCad = parseNonNegative('purchasecostcad', 'PurchaseCostCAD', 0, MAX_COST_CAD);
+    const sellingPriceCad = parseNonNegative('sellingpricecad', 'SellingPriceCAD', 0, MAX_COST_CAD);
 
     if (rowErrors.length === 0) {
       if (reservedQuantity > quantityOnHand) {
@@ -253,6 +265,14 @@ export function parseProductsCsv(
     } else if (!matchedUnit) {
       rowErrors.push(
         `Row ${rowNumber} (${sku.toUpperCase()}): Invalid UnitOfMeasure "${rawUnit}".`
+      );
+    } else if (
+      isDiscreteUnit(matchedUnit) &&
+      ((Number.isFinite(quantityOnHand) && !Number.isInteger(quantityOnHand)) ||
+        (Number.isFinite(reservedQuantity) && !Number.isInteger(reservedQuantity)))
+    ) {
+      rowErrors.push(
+        `Row ${rowNumber} (${sku.toUpperCase()}): Quantities for unit "${matchedUnit}" must be whole numbers.`
       );
     }
 

@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import { AppShell } from './components/layout/AppShell';
+import { ErrorBoundary } from './components/layout/ErrorBoundary';
+import { StorageRecoveryScreen } from './components/layout/StorageRecoveryScreen';
 import { CreatePoModal, DraftPoLineSeed } from './components/modals/CreatePoModal';
 import { ImportCsvModal } from './components/modals/ImportCsvModal';
 import { MovementModal } from './components/modals/MovementModal';
 import { ProductModal } from './components/modals/ProductModal';
-import { InventoryProvider } from './context/InventoryStore';
+import { InventoryProvider, useInventoryStore } from './context/InventoryStore';
 import { ForecastingPage } from './pages/ForecastingPage';
 import { IntelligencePage } from './pages/IntelligencePage';
 import { InventoryLedgerPage } from './pages/InventoryLedgerPage';
@@ -182,10 +184,20 @@ function WorkspaceRouter() {
   );
 }
 
+function AppContent() {
+  const { recoveryInfo } = useInventoryStore();
+  if (recoveryInfo) {
+    return <StorageRecoveryScreen />;
+  }
+  return <WorkspaceRouter />;
+}
+
 export default function App() {
   return (
-    <InventoryProvider>
-      <WorkspaceRouter />
-    </InventoryProvider>
+    <ErrorBoundary>
+      <InventoryProvider>
+        <AppContent />
+      </InventoryProvider>
+    </ErrorBoundary>
   );
 }
