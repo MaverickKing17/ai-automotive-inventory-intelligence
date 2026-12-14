@@ -1996,8 +1996,21 @@ export function createDemoState(): AppState {
     },
   ];
 
+  const nextPoNumberByYear: Record<string, number> = {};
+  for (const po of purchaseOrders) {
+    const match = /^PO-(\d{4})-(\d+)$/i.exec(po.poNumber.trim());
+    if (!match) continue;
+    const yearKey = match[1];
+    const seq = Number(match[2]);
+    if (Number.isFinite(seq)) {
+      nextPoNumberByYear[yearKey] = Math.max(nextPoNumberByYear[yearKey] ?? 1, seq + 1);
+    }
+  }
+
   return {
     schemaVersion: 1,
+    nextPoNumberByYear,
+    processedIdempotencyKeys: {},
     settings: {
       shopId,
       shopName: 'North York Precision Auto Care',

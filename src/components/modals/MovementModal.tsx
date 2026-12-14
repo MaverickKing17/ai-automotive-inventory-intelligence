@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
-import { previewStockMovement } from '../../services/inventoryEngine';
+import { createUniqueId, previewStockMovement } from '../../services/inventoryEngine';
 import { StockMovement, StockMovementType } from '../../types/inventory';
 
 const MOVEMENT_TYPES: { value: StockMovementType; label: string; hint: string }[] = [
@@ -86,10 +86,27 @@ export const MovementModal: React.FC<MovementModalProps> = ({
   const [destinationLocation, setDestinationLocation] = useState('');
   const [reason, setReason] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      submittingRef.current = false;
+      setIsSubmitting(false);
+      setNotice(null);
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setError(null);
+    setNotice(null);
+    submittingRef.current = false;
+    setIsSubmitting(false);
+    setIdempotencyKey(createUniqueId('mov-idem'));
     const initialId =
       preselectedProductId && activeProducts.some((p) => p.id === preselectedProductId)
         ? preselectedProductId
@@ -197,23 +214,39 @@ export const MovementModal: React.FC<MovementModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
     setError(null);
-    const res = recordMovement({
-      productId,
-      type,
-      quantity: parsedQty,
-      adjustmentDirection,
-      releaseReserved: parsedRelease,
-      referenceType,
-      referenceCode,
-      destinationLocation,
-      reason,
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    setNotice(null);
+    try {
+      const res = recordMovement({
+        productId,
+        type,
+        quantity: parsedQty,
+        adjustmentDirection,
+        releaseReserved: parsedRelease,
+        referenceType,
+        referenceCode,
+        destinationLocation,
+        reason,
+        idempotencyKey,
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      if (res.noOp) {
+        setNotice(
+          res.message ?? 'Duplicate submission ignored (no-op): stock movement was already posted.'
+        );
+        return;
+      }
+      onClose();
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
-    onClose();
   };
 
   return (
@@ -242,6 +275,11 @@ export const MovementModal: React.FC<MovementModalProps> = ({
           {error && (
             <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
               {error}
+            </div>
+          )}
+          {notice && (
+            <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+              {notice}
             </div>
           )}
 
@@ -502,10 +540,10 @@ export const MovementModal: React.FC<MovementModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={!selectedProduct || Boolean(blockReason)}
+              disabled={!selectedProduct || Boolean(blockReason) || isSubmitting}
               className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              Post Transaction
+              {isSubmitting ? 'Posting...' : 'Post Transaction'}
             </button>
           </div>
         </form>

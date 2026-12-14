@@ -20,6 +20,20 @@ export const STATIC_REPLENISHMENT_CAP = 100;
 export const MAX_QUANTITY = 1_000_000;
 export const MAX_COST_CAD = 10_000_000;
 
+let fallbackIdCounter = 0;
+
+export function createUniqueId(prefix: string): string {
+  const cryptoObj =
+    typeof globalThis !== 'undefined' ? (globalThis as { crypto?: Crypto }).crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return `${prefix}-${cryptoObj.randomUUID()}`;
+  }
+  fallbackIdCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${fallbackIdCounter.toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+}
+
 const DISCRETE_UNITS: ReadonlySet<UnitOfMeasure> = new Set([
   'Each',
   'Set',
@@ -1444,6 +1458,7 @@ export interface RecordMovementInput {
   referenceCode?: string;
   destinationLocation?: string;
   locationId?: string;
+  idempotencyKey?: string;
 }
 
 export interface StockMovementPreview {
@@ -1588,7 +1603,7 @@ export function applyStockMovement(
   const nowIso = new Date().toISOString();
 
   const movement: StockMovement = {
-    id: `mov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: createUniqueId('mov'),
     shopId: state.settings.shopId,
     locationId: input.locationId ?? product.locationId,
     productId: product.id,
@@ -1634,7 +1649,7 @@ export function applyStockMovement(
       : `On Hand ${previousOnHand} → ${newOnHand}`;
 
   const auditEntry = {
-    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: createUniqueId('aud'),
     shopId: state.settings.shopId,
     timestamp: nowIso,
     userId: activeUser.id,

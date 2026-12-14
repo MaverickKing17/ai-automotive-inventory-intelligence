@@ -336,6 +336,8 @@ export interface ReplenishmentRecommendation {
 
 export interface AppState {
   schemaVersion?: number;
+  nextPoNumberByYear?: Record<string, number>;
+  processedIdempotencyKeys?: Record<string, string>;
   settings: ShopSettings;
   locations: ShopLocation[];
   users: ShopUser[];

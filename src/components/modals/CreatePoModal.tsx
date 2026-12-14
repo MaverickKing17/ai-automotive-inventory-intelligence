@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
 import { formatCad } from '../../data/canadianConfig';
-import { MAX_COST_CAD, MAX_QUANTITY } from '../../services/inventoryEngine';
+import { createUniqueId, MAX_COST_CAD, MAX_QUANTITY } from '../../services/inventoryEngine';
 import { PurchaseOrder } from '../../types/inventory';
 
 export interface DraftPoLineSeed {
@@ -63,10 +63,27 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<DraftPoLineInput[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      submittingRef.current = false;
+      setIsSubmitting(false);
+      setNotice(null);
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setError(null);
+    setNotice(null);
+    submittingRef.current = false;
+    setIsSubmitting(false);
+    setIdempotencyKey(createUniqueId('po-idem'));
     const supId = initialSupplierId || state.suppliers[0]?.id || '';
     setSupplierId(supId);
     const sup = state.suppliers.find((s) => s.id === supId);
@@ -140,25 +157,41 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
     setError(null);
-    const res = createPurchaseOrder({
-      supplierId,
-      locationId,
-      expectedDeliveryDate,
-      notes,
-      source,
-      lines: lines.map((l) => ({
-        productId: l.productId,
-        orderedQty: parseStrictNumber(l.orderedQty),
-        unitCostCad: parseStrictNumber(l.unitCostCad),
-      })),
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    setNotice(null);
+    try {
+      const res = createPurchaseOrder({
+        supplierId,
+        locationId,
+        expectedDeliveryDate,
+        notes,
+        source,
+        idempotencyKey,
+        lines: lines.map((l) => ({
+          productId: l.productId,
+          orderedQty: parseStrictNumber(l.orderedQty),
+          unitCostCad: parseStrictNumber(l.unitCostCad),
+        })),
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      if (res.noOp) {
+        setNotice(
+          res.message ?? `Duplicate submission ignored (no-op): ${res.po.poNumber} was already created.`
+        );
+        return;
+      }
+      onCreated?.(res.po.poNumber);
+      onClose();
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
-    onCreated?.(res.po.poNumber);
-    onClose();
   };
 
   return (
@@ -187,6 +220,11 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
           {error && (
             <div className="p-3 rounded-md bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
               {error}
+            </div>
+          )}
+          {notice && (
+            <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+              {notice}
             </div>
           )}
 
@@ -412,9 +450,10 @@ export const CreatePoModal: React.FC<CreatePoModalProps> = ({
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400"
+              disabled={isSubmitting}
+              className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              Save Draft Purchase Order
+              {isSubmitting ? 'Saving Draft...' : 'Save Draft Purchase Order'}
             </button>
           </div>
         </form>

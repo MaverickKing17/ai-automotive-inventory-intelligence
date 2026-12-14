@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Building2, Edit3, Plus, X } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
 import { formatCad, formatCanadianPostalCode, PROVINCIAL_TAX_PRESETS } from '../data/canadianConfig';
@@ -17,6 +17,8 @@ export const SuppliersPage: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Supplier | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const [form, setForm] = useState({
     name: '',
@@ -37,6 +39,8 @@ export const SuppliersPage: React.FC = () => {
   const openNew = () => {
     setEditing(null);
     setError(null);
+    submittingRef.current = false;
+    setIsSubmitting(false);
     setForm({
       name: '',
       accountNumber: '',
@@ -58,6 +62,8 @@ export const SuppliersPage: React.FC = () => {
   const openEdit = (s: Supplier) => {
     setEditing(s);
     setError(null);
+    submittingRef.current = false;
+    setIsSubmitting(false);
     setForm({
       name: s.name,
       accountNumber: s.accountNumber,
@@ -78,20 +84,28 @@ export const SuppliersPage: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
     setError(null);
-    const { leadTimeDaysInput, minimumOrderCadInput, ...rest } = form;
-    const res = addOrUpdateSupplier({
-      ...rest,
-      id: editing?.id,
-      leadTimeDays: parseStrictNumber(leadTimeDaysInput),
-      minimumOrderCad: parseStrictNumber(minimumOrderCadInput),
-      postalCode: formatCanadianPostalCode(form.postalCode),
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    try {
+      const { leadTimeDaysInput, minimumOrderCadInput, ...rest } = form;
+      const res = addOrUpdateSupplier({
+        ...rest,
+        id: editing?.id,
+        leadTimeDays: parseStrictNumber(leadTimeDaysInput),
+        minimumOrderCad: parseStrictNumber(minimumOrderCadInput),
+        postalCode: formatCanadianPostalCode(form.postalCode),
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setModalOpen(false);
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
-    setModalOpen(false);
   };
 
   return (
@@ -337,9 +351,10 @@ export const SuppliersPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-md bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400"
+                  disabled={isSubmitting}
+                  className="px-4 py-2 rounded-md bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  Save Supplier
+                  {isSubmitting ? 'Saving...' : 'Save Supplier'}
                 </button>
               </div>
             </form>

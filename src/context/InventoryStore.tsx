@@ -10,6 +10,7 @@ import { createDemoState } from '../data/demoData';
 import { downloadTextFile } from '../services/csvUtils';
 import {
   applyStockMovement,
+  createUniqueId,
   getAvailableQuantity,
   getQuantityOnOrder,
   isDiscreteUnit,
@@ -64,9 +65,65 @@ const VALID_PRODUCT_UNITS: ReadonlySet<UnitOfMeasure> = new Set([
 ]);
 
 export const MAX_TAX_RATE = 0.3;
+const MAX_IDEMPOTENCY_HISTORY = 250;
 
 export function makeUniqueId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  return createUniqueId(prefix);
+}
+
+function getLatestActiveUser(latest: AppState): ShopUser {
+  return latest.users.find((u) => u.id === latest.activeUserId) ?? latest.users[0];
+}
+
+function withRecordedIdempotencyKey(
+  existing: Record<string, string> | undefined,
+  key: string | undefined,
+  entityId: string
+): Record<string, string> | undefined {
+  const trimmed = key?.trim();
+  if (!trimmed) return existing;
+  const entries = Object.entries(existing ?? {}).filter(([k]) => k !== trimmed);
+  entries.push([trimmed, entityId]);
+  if (entries.length > MAX_IDEMPOTENCY_HISTORY) {
+    entries.splice(0, entries.length - MAX_IDEMPOTENCY_HISTORY);
+  }
+  return Object.fromEntries(entries);
+}
+
+function allocateNextPoNumber(latest: AppState): {
+  poNumber: string;
+  nextPoNumberByYear: Record<string, number>;
+} {
+  const year = new Date().getFullYear();
+  const yearKey = String(year);
+  const prefix = `PO-${year}-`;
+  const existingSet = new Set(latest.purchaseOrders.map((po) => po.poNumber.toUpperCase()));
+
+  let maxSeqFromPos = 0;
+  for (const po of latest.purchaseOrders) {
+    const match = /^PO-(\d{4})-(\d+)$/i.exec(po.poNumber.trim());
+    if (!match) continue;
+    if (Number(match[1]) === year) {
+      const seq = Number(match[2]);
+      if (Number.isFinite(seq) && seq > maxSeqFromPos) {
+        maxSeqFromPos = seq;
+      }
+    }
+  }
+
+  const storedCounter = latest.nextPoNumberByYear?.[yearKey] ?? 1;
+  let nextSeq = Math.max(storedCounter, maxSeqFromPos + 1);
+  while (existingSet.has(`${prefix}${String(nextSeq).padStart(3, '0')}`)) {
+    nextSeq += 1;
+  }
+
+  return {
+    poNumber: `${prefix}${String(nextSeq).padStart(3, '0')}`,
+    nextPoNumberByYear: {
+      ...(latest.nextPoNumberByYear ?? {}),
+      [yearKey]: nextSeq + 1,
+    },
+  };
 }
 
 export function isValidExpectedDeliveryDate(value: string): boolean {
@@ -225,6 +282,7 @@ export interface CreatePoInput {
   notes: string;
   source: PurchaseOrder['source'];
   lines: { productId: string; orderedQty: number; unitCostCad: number }[];
+  idempotencyKey?: string;
 }
 
 interface InventoryContextValue {
@@ -240,11 +298,21 @@ interface InventoryContextValue {
   addProduct: (input: CreateProductInput) => { ok: true; product: Product } | { ok: false; error: string };
   updateProduct: (id: string, patch: Partial<CreateProductInput> & { status?: Product['status']; shopId?: string }) => { ok: true } | { ok: false; error: string };
   archiveProduct: (id: string, targetStatus?: 'Archived' | 'Active') => { ok: true } | { ok: false; error: string };
-  importProductsBatch: (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => { ok: true; count: number } | { ok: false; error: string };
-  recordMovement: (input: RecordMovementInput) => { ok: true } | { ok: false; error: string };
-  createPurchaseOrder: (input: CreatePoInput) => { ok: true; po: PurchaseOrder } | { ok: false; error: string };
+  importProductsBatch: (
+    items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]
+  ) => { ok: true; count: number; noOp?: boolean; message?: string } | { ok: false; error: string };
+  recordMovement: (
+    input: RecordMovementInput
+  ) => { ok: true; noOp?: boolean; message?: string } | { ok: false; error: string };
+  createPurchaseOrder: (
+    input: CreatePoInput
+  ) => { ok: true; po: PurchaseOrder; noOp?: boolean; message?: string } | { ok: false; error: string };
   transitionPoStatus: (poId: string, nextStatus: PurchaseOrderStatus) => { ok: true } | { ok: false; error: string };
-  receivePoQuantities: (poId: string, receivedByLine: Record<string, number>) => { ok: true } | { ok: false; error: string };
+  receivePoQuantities: (
+    poId: string,
+    receivedByLine: Record<string, number>,
+    idempotencyKey?: string
+  ) => { ok: true; noOp?: boolean; message?: string } | { ok: false; error: string };
   addOrUpdateSupplier: (supplier: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => { ok: true } | { ok: false; error: string };
   updateSettings: (patch: Partial<ShopSettings>) => { ok: true } | { ok: false; error: string };
   addLocation: (loc: Omit<ShopLocation, 'id' | 'shopId'>) => { ok: true } | { ok: false; error: string };
@@ -338,8 +406,14 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
-  const commitState = useCallback(
-    (buildNext: AppState | ((prev: AppState) => AppState)): { ok: true; state: AppState } | { ok: false; error: string } => {
+  type MutationPlan<T> =
+    | { ok: true; nextState: AppState; result: T; skipPersist?: boolean }
+    | { ok: false; error: string };
+
+  const runMutation = useCallback(
+    <T extends Record<string, unknown>>(
+      buildPlan: (latest: AppState) => MutationPlan<T>
+    ): ({ ok: true } & T) | { ok: false; error: string } => {
       if (crossTabConflictRef.current) {
         return {
           ok: false,
@@ -365,19 +439,26 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
 
-      const prev = stateRef.current;
-      const nextState = typeof buildNext === 'function' ? buildNext(prev) : buildNext;
-      const saveRes = persistStateToStorage(nextState);
+      const latest = stateRef.current;
+      const plan = buildPlan(latest);
+      if (!plan.ok) {
+        return { ok: false, error: plan.error };
+      }
+      if (plan.skipPersist) {
+        return { ok: true, ...plan.result };
+      }
+
+      const saveRes = persistStateToStorage(plan.nextState);
       if (!saveRes.ok) {
         setStorageError(saveRes.error);
         return { ok: false, error: saveRes.error };
       }
 
       lastWrittenRawRef.current = saveRes.serialized;
-      stateRef.current = nextState;
+      stateRef.current = plan.nextState;
       setStorageError(null);
-      setState(nextState);
-      return { ok: true, state: nextState };
+      setState(() => plan.nextState);
+      return { ok: true, ...plan.result };
     },
     []
   );
@@ -399,1265 +480,1342 @@ export const InventoryProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const setActiveUser = useCallback(
     (userId: string) => {
-      commitState((prev) => ({ ...prev, activeUserId: userId }));
+      runMutation((latest) => ({
+        ok: true,
+        nextState: { ...latest, activeUserId: userId },
+        result: {},
+      }));
     },
-    [commitState]
+    [runMutation]
   );
 
   const setActiveLocation = useCallback(
     (locationId: string) => {
-      commitState((prev) => ({ ...prev, activeLocationId: locationId }));
+      runMutation((latest) => ({
+        ok: true,
+        nextState: { ...latest, activeLocationId: locationId },
+        result: {},
+      }));
     },
-    [commitState]
+    [runMutation]
   );
 
   const addProduct = useCallback(
-    (input: CreateProductInput) => {
-      const cur = stateRef.current;
-      if (!can('EDIT_PRODUCT')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot create inventory SKUs.` };
-      }
-      const skuTrimmed = (input.sku ?? '').trim().toUpperCase();
-      const nameTrimmed = (input.name ?? '').trim();
-      if (!skuTrimmed || !nameTrimmed) {
-        return { ok: false as const, error: 'Product name and SKU are required.' };
-      }
-      if (cur.products.some((p) => p.sku.trim().toUpperCase() === skuTrimmed)) {
-        return { ok: false as const, error: `SKU "${skuTrimmed}" already exists in the ledger.` };
-      }
-      if (!VALID_PRODUCT_CATEGORIES.has(input.category)) {
-        return { ok: false as const, error: `Invalid category "${String(input.category)}".` };
-      }
-      if (!VALID_PRODUCT_UNITS.has(input.unitOfMeasure)) {
-        return { ok: false as const, error: `Invalid unit of measure "${String(input.unitOfMeasure)}".` };
-      }
-      if (!input.supplierId || !cur.suppliers.some((s) => s.id === input.supplierId)) {
-        return { ok: false as const, error: `Unknown supplier "${String(input.supplierId)}".` };
-      }
-      if (!input.locationId || !cur.locations.some((l) => l.id === input.locationId)) {
-        return { ok: false as const, error: `Unknown shop location "${String(input.locationId)}".` };
-      }
-      const validation = validateProductValues(input);
-      if (!validation.valid) {
-        return { ok: false as const, error: validation.error };
-      }
-      if (
-        isDiscreteUnit(input.unitOfMeasure) &&
-        (!Number.isInteger(input.quantityOnHand) || !Number.isInteger(input.reservedQuantity))
-      ) {
-        return {
-          ok: false as const,
-          error: `Initial on-hand and reserved quantities for unit "${input.unitOfMeasure}" must be whole numbers.`,
+    (input: CreateProductInput) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_PRODUCT')) {
+          return { ok: false, error: `Role "${user.role}" cannot create inventory SKUs.` };
+        }
+        const skuTrimmed = (input.sku ?? '').trim().toUpperCase();
+        const nameTrimmed = (input.name ?? '').trim();
+        if (!skuTrimmed || !nameTrimmed) {
+          return { ok: false, error: 'Product name and SKU are required.' };
+        }
+        if (latest.products.some((p) => p.sku.trim().toUpperCase() === skuTrimmed)) {
+          return { ok: false, error: `SKU "${skuTrimmed}" already exists in the ledger.` };
+        }
+        if (!VALID_PRODUCT_CATEGORIES.has(input.category)) {
+          return { ok: false, error: `Invalid category "${String(input.category)}".` };
+        }
+        if (!VALID_PRODUCT_UNITS.has(input.unitOfMeasure)) {
+          return { ok: false, error: `Invalid unit of measure "${String(input.unitOfMeasure)}".` };
+        }
+        if (!input.supplierId || !latest.suppliers.some((s) => s.id === input.supplierId)) {
+          return { ok: false, error: `Unknown supplier "${String(input.supplierId)}".` };
+        }
+        if (!input.locationId || !latest.locations.some((l) => l.id === input.locationId)) {
+          return { ok: false, error: `Unknown shop location "${String(input.locationId)}".` };
+        }
+        const validation = validateProductValues(input);
+        if (!validation.valid) {
+          return { ok: false, error: validation.error };
+        }
+        if (
+          isDiscreteUnit(input.unitOfMeasure) &&
+          (!Number.isInteger(input.quantityOnHand) || !Number.isInteger(input.reservedQuantity))
+        ) {
+          return {
+            ok: false,
+            error: `Initial on-hand and reserved quantities for unit "${input.unitOfMeasure}" must be whole numbers.`,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const newProduct: Product = {
+          ...input,
+          id: createUniqueId('prd'),
+          shopId: latest.settings.shopId,
+          sku: skuTrimmed,
+          name: nameTrimmed,
+          status: 'Active',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          isDemoData: latest.settings.isDemoDataset,
         };
-      }
 
-      const nowIso = new Date().toISOString();
-      const newProduct: Product = {
-        ...input,
-        id: makeUniqueId('prd'),
-        shopId: cur.settings.shopId,
-        sku: skuTrimmed,
-        name: nameTrimmed,
-        status: 'Active',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        isDemoData: cur.settings.isDemoDataset,
-      };
+        const auditEntry = {
+          id: createUniqueId('aud'),
+          shopId: latest.settings.shopId,
+          timestamp: nowIso,
+          userId: user.id,
+          userName: user.name,
+          userRole: user.role,
+          action: 'CREATE_PRODUCT',
+          entityType: 'PRODUCT' as const,
+          entityId: newProduct.id,
+          summary: `Added SKU ${newProduct.sku} (${newProduct.name}) with ${newProduct.quantityOnHand} on hand`,
+        };
 
-      const auditEntry = {
-        id: makeUniqueId('aud'),
-        shopId: cur.settings.shopId,
-        timestamp: nowIso,
-        userId: activeUser.id,
-        userName: activeUser.name,
-        userRole: activeUser.role,
-        action: 'CREATE_PRODUCT',
-        entityType: 'PRODUCT' as const,
-        entityId: newProduct.id,
-        summary: `Added SKU ${newProduct.sku} (${newProduct.name}) with ${newProduct.quantityOnHand} on hand`,
-      };
+        const initialMovements =
+          newProduct.quantityOnHand > 0
+            ? [
+                {
+                  id: createUniqueId('mov'),
+                  shopId: latest.settings.shopId,
+                  locationId: newProduct.locationId,
+                  productId: newProduct.id,
+                  sku: newProduct.sku,
+                  productName: newProduct.name,
+                  type: 'STOCK_ADJUSTMENT' as const,
+                  quantityDelta: newProduct.quantityOnHand,
+                  absoluteQuantity: newProduct.quantityOnHand,
+                  previousOnHand: 0,
+                  newOnHand: newProduct.quantityOnHand,
+                  previousReserved: 0,
+                  newReserved: newProduct.reservedQuantity,
+                  unitCostCad: newProduct.purchaseCostCad,
+                  occurredAt: nowIso,
+                  userId: user.id,
+                  userName: user.name,
+                  reason: 'Initial SKU opening physical count',
+                  referenceType: 'CYCLE_COUNT' as const,
+                  referenceCode: 'OPENING-COUNT',
+                  isDemoData: latest.settings.isDemoDataset,
+                },
+              ]
+            : [];
 
-      const initialMovements =
-        newProduct.quantityOnHand > 0
-          ? [
-              {
-                id: makeUniqueId('mov'),
-                shopId: cur.settings.shopId,
-                locationId: newProduct.locationId,
-                productId: newProduct.id,
-                sku: newProduct.sku,
-                productName: newProduct.name,
-                type: 'STOCK_ADJUSTMENT' as const,
-                quantityDelta: newProduct.quantityOnHand,
-                absoluteQuantity: newProduct.quantityOnHand,
-                previousOnHand: 0,
-                newOnHand: newProduct.quantityOnHand,
-                previousReserved: 0,
-                newReserved: newProduct.reservedQuantity,
-                unitCostCad: newProduct.purchaseCostCad,
-                occurredAt: nowIso,
-                userId: activeUser.id,
-                userName: activeUser.name,
-                reason: 'Initial SKU opening physical count',
-                referenceType: 'CYCLE_COUNT' as const,
-                referenceCode: 'OPENING-COUNT',
-                isDemoData: cur.settings.isDemoDataset,
-              },
-            ]
-          : [];
-
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        products: [newProduct, ...prev.products],
-        movements: [...initialMovements, ...prev.movements],
-        auditLogs: [auditEntry, ...prev.auditLogs],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-
-      return { ok: true as const, product: newProduct };
-    },
-    [activeUser, can, commitState]
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            products: [newProduct, ...latest.products],
+            movements: [...initialMovements, ...latest.movements],
+            auditLogs: [auditEntry, ...latest.auditLogs],
+          },
+          result: { product: newProduct },
+        };
+      }),
+    [runMutation]
   );
 
   const updateProduct = useCallback(
     (
       id: string,
       patch: Partial<CreateProductInput> & { status?: Product['status']; shopId?: string }
-    ) => {
-      const cur = stateRef.current;
-      if (!can('EDIT_PRODUCT')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot edit product records.` };
-      }
-      const existing = cur.products.find((p) => p.id === id);
-      if (!existing) return { ok: false as const, error: 'Product not found.' };
+    ) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_PRODUCT')) {
+          return { ok: false, error: `Role "${user.role}" cannot edit product records.` };
+        }
+        const existing = latest.products.find((p) => p.id === id);
+        if (!existing) return { ok: false, error: 'Product not found.' };
 
-      if (patch.shopId !== undefined && patch.shopId !== existing.shopId) {
-        return { ok: false as const, error: 'Shop ID is immutable and cannot be changed on a product.' };
-      }
+        if (patch.shopId !== undefined && patch.shopId !== existing.shopId) {
+          return { ok: false, error: 'Shop ID is immutable and cannot be changed on a product.' };
+        }
 
-      // Reject quantity changes outright rather than silently ignoring them with ok=true
-      if (patch.quantityOnHand !== undefined || patch.reservedQuantity !== undefined) {
-        return {
-          ok: false as const,
-          error:
-            'On-hand and reserved quantities cannot be edited directly; record a Stock Movement instead.',
+        if (patch.quantityOnHand !== undefined || patch.reservedQuantity !== undefined) {
+          return {
+            ok: false,
+            error:
+              'On-hand and reserved quantities cannot be edited directly; record a Stock Movement instead.',
+          };
+        }
+
+        if (patch.sku !== undefined) {
+          const nextSku = patch.sku.trim().toUpperCase();
+          if (!nextSku) {
+            return { ok: false, error: 'Product SKU is required and cannot be blank.' };
+          }
+          if (nextSku !== existing.sku.trim().toUpperCase()) {
+            return {
+              ok: false,
+              error: `SKU "${existing.sku}" is locked after creation and cannot be changed to "${nextSku}".`,
+            };
+          }
+        }
+
+        if (patch.name !== undefined && !patch.name.trim()) {
+          return { ok: false, error: 'Product name is required and cannot be blank.' };
+        }
+
+        if (patch.category !== undefined && !VALID_PRODUCT_CATEGORIES.has(patch.category)) {
+          return { ok: false, error: `Invalid category "${String(patch.category)}".` };
+        }
+
+        if (patch.supplierId !== undefined) {
+          if (!patch.supplierId.trim() || !latest.suppliers.some((s) => s.id === patch.supplierId)) {
+            return { ok: false, error: `Unknown supplier "${String(patch.supplierId)}".` };
+          }
+        }
+
+        if (patch.locationId !== undefined) {
+          if (!patch.locationId.trim() || !latest.locations.some((l) => l.id === patch.locationId)) {
+            return { ok: false, error: `Unknown shop location "${String(patch.locationId)}".` };
+          }
+          if (patch.locationId !== existing.locationId) {
+            return {
+              ok: false,
+              error: `Cannot change shop location for ${existing.sku} directly on product edit (would relocate ${existing.quantityOnHand} unit(s) without a ledger movement). Record an Inventory Transfer movement instead.`,
+            };
+          }
+        }
+
+        const nextUnit = patch.unitOfMeasure ?? existing.unitOfMeasure;
+        if (patch.unitOfMeasure !== undefined) {
+          if (!VALID_PRODUCT_UNITS.has(patch.unitOfMeasure)) {
+            return {
+              ok: false,
+              error: `Invalid unit of measure "${String(patch.unitOfMeasure)}".`,
+            };
+          }
+          if (patch.unitOfMeasure !== existing.unitOfMeasure) {
+            const hasMovements = latest.movements.some((m) => m.productId === id);
+            if (hasMovements) {
+              return {
+                ok: false,
+                error: `Cannot change unit of measure for ${existing.sku} ("${existing.unitOfMeasure}" -> "${patch.unitOfMeasure}") while movement history exists.`,
+              };
+            }
+            if (
+              isDiscreteUnit(nextUnit) &&
+              (!Number.isInteger(existing.quantityOnHand) || !Number.isInteger(existing.reservedQuantity))
+            ) {
+              return {
+                ok: false,
+                error: `Cannot switch unit to "${nextUnit}" while fractional on-hand or reserved quantities remain.`,
+              };
+            }
+          }
+        }
+
+        if (patch.status !== undefined) {
+          if (patch.status !== 'Active' && patch.status !== 'Archived') {
+            return { ok: false, error: `Invalid product status "${String(patch.status)}".` };
+          }
+          if (patch.status === 'Archived' && existing.reservedQuantity > 0) {
+            return {
+              ok: false,
+              error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) are currently reserved. Release or consume reservations first.`,
+            };
+          }
+        }
+
+        const candidate: ProductNumericValues = {
+          quantityOnHand: existing.quantityOnHand,
+          reservedQuantity: existing.reservedQuantity,
+          minStockThreshold: patch.minStockThreshold ?? existing.minStockThreshold,
+          reorderPoint: patch.reorderPoint ?? existing.reorderPoint,
+          safetyStockLevel: patch.safetyStockLevel ?? existing.safetyStockLevel,
+          maxStockLevel: patch.maxStockLevel ?? existing.maxStockLevel,
+          purchaseCostCad: patch.purchaseCostCad ?? existing.purchaseCostCad,
+          sellingPriceCad: patch.sellingPriceCad ?? existing.sellingPriceCad,
         };
-      }
-
-      // Lock SKU on update (normalized comparison; renaming or duplicating SKU is blocked)
-      if (patch.sku !== undefined) {
-        const nextSku = patch.sku.trim().toUpperCase();
-        if (!nextSku) {
-          return { ok: false as const, error: 'Product SKU is required and cannot be blank.' };
+        const validation = validateProductValues(candidate);
+        if (!validation.valid) {
+          return { ok: false, error: validation.error };
         }
-        if (nextSku !== existing.sku.trim().toUpperCase()) {
-          return {
-            ok: false as const,
-            error: `SKU "${existing.sku}" is locked after creation and cannot be changed to "${nextSku}".`,
-          };
-        }
-      }
 
-      if (patch.name !== undefined && !patch.name.trim()) {
-        return { ok: false as const, error: 'Product name is required and cannot be blank.' };
-      }
+        const oldCost = existing.purchaseCostCad;
+        const newCost = candidate.purchaseCostCad;
+        const costChanged = Math.abs(newCost - oldCost) > 1e-9;
+        const oldValuation = Math.round(existing.quantityOnHand * oldCost * 100) / 100;
+        const newValuation = Math.round(existing.quantityOnHand * newCost * 100) / 100;
+        const valuationDelta = Math.round((newValuation - oldValuation) * 100) / 100;
+        const deltaSign = valuationDelta >= 0 ? '+' : '-';
 
-      if (patch.category !== undefined && !VALID_PRODUCT_CATEGORIES.has(patch.category)) {
-        return { ok: false as const, error: `Invalid category "${String(patch.category)}".` };
-      }
+        const auditSummary = costChanged
+          ? `Updated ${existing.sku} · Cost revaluation $${oldCost.toFixed(2)} → $${newCost.toFixed(2)} CAD (inventory valuation impact ${deltaSign}$${Math.abs(valuationDelta).toFixed(2)} CAD across ${existing.quantityOnHand} unit(s): $${oldValuation.toFixed(2)} → $${newValuation.toFixed(2)} CAD)`
+          : `Updated metadata/thresholds for ${existing.sku}`;
 
-      if (patch.supplierId !== undefined) {
-        if (!patch.supplierId.trim() || !cur.suppliers.some((s) => s.id === patch.supplierId)) {
-          return { ok: false as const, error: `Unknown supplier "${String(patch.supplierId)}".` };
-        }
-      }
-
-      if (patch.locationId !== undefined) {
-        if (!patch.locationId.trim() || !cur.locations.some((l) => l.id === patch.locationId)) {
-          return { ok: false as const, error: `Unknown shop location "${String(patch.locationId)}".` };
-        }
-        if (patch.locationId !== existing.locationId) {
-          return {
-            ok: false as const,
-            error: `Cannot change shop location for ${existing.sku} directly on product edit (would relocate ${existing.quantityOnHand} unit(s) without a ledger movement). Record an Inventory Transfer movement instead.`,
-          };
-        }
-      }
-
-      const nextUnit = patch.unitOfMeasure ?? existing.unitOfMeasure;
-      if (patch.unitOfMeasure !== undefined) {
-        if (!VALID_PRODUCT_UNITS.has(patch.unitOfMeasure)) {
-          return {
-            ok: false as const,
-            error: `Invalid unit of measure "${String(patch.unitOfMeasure)}".`,
-          };
-        }
-        if (patch.unitOfMeasure !== existing.unitOfMeasure) {
-          const hasMovements = cur.movements.some((m) => m.productId === id);
-          if (hasMovements) {
-            return {
-              ok: false as const,
-              error: `Cannot change unit of measure for ${existing.sku} ("${existing.unitOfMeasure}" -> "${patch.unitOfMeasure}") while movement history exists.`,
-            };
-          }
-          if (
-            isDiscreteUnit(nextUnit) &&
-            (!Number.isInteger(existing.quantityOnHand) || !Number.isInteger(existing.reservedQuantity))
-          ) {
-            return {
-              ok: false as const,
-              error: `Cannot switch unit to "${nextUnit}" while fractional on-hand or reserved quantities remain.`,
-            };
-          }
-        }
-      }
-
-      if (patch.status !== undefined) {
-        if (patch.status !== 'Active' && patch.status !== 'Archived') {
-          return { ok: false as const, error: `Invalid product status "${String(patch.status)}".` };
-        }
-        if (patch.status === 'Archived' && existing.reservedQuantity > 0) {
-          return {
-            ok: false as const,
-            error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) are currently reserved. Release or consume reservations first.`,
-          };
-        }
-      }
-
-      const candidate: ProductNumericValues = {
-        quantityOnHand: existing.quantityOnHand,
-        reservedQuantity: existing.reservedQuantity,
-        minStockThreshold: patch.minStockThreshold ?? existing.minStockThreshold,
-        reorderPoint: patch.reorderPoint ?? existing.reorderPoint,
-        safetyStockLevel: patch.safetyStockLevel ?? existing.safetyStockLevel,
-        maxStockLevel: patch.maxStockLevel ?? existing.maxStockLevel,
-        purchaseCostCad: patch.purchaseCostCad ?? existing.purchaseCostCad,
-        sellingPriceCad: patch.sellingPriceCad ?? existing.sellingPriceCad,
-      };
-      const validation = validateProductValues(candidate);
-      if (!validation.valid) {
-        return { ok: false as const, error: validation.error };
-      }
-
-      const oldCost = existing.purchaseCostCad;
-      const newCost = candidate.purchaseCostCad;
-      const costChanged = Math.abs(newCost - oldCost) > 1e-9;
-      const oldValuation = Math.round(existing.quantityOnHand * oldCost * 100) / 100;
-      const newValuation = Math.round(existing.quantityOnHand * newCost * 100) / 100;
-      const valuationDelta = Math.round((newValuation - oldValuation) * 100) / 100;
-      const deltaSign = valuationDelta >= 0 ? '+' : '-';
-
-      const auditSummary = costChanged
-        ? `Updated ${existing.sku} · Cost revaluation $${oldCost.toFixed(2)} → $${newCost.toFixed(2)} CAD (inventory valuation impact ${deltaSign}$${Math.abs(valuationDelta).toFixed(2)} CAD across ${existing.quantityOnHand} unit(s): $${oldValuation.toFixed(2)} → $${newValuation.toFixed(2)} CAD)`
-        : `Updated metadata/thresholds for ${existing.sku}`;
-
-      const nowIso = new Date().toISOString();
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        products: prev.products.map((p) => {
-          if (p.id !== id) return p;
-          return {
-            ...p,
-            ...patch,
-            id: p.id,
-            shopId: p.shopId,
-            sku: p.sku.trim().toUpperCase(),
-            name: patch.name !== undefined ? patch.name.trim() : p.name,
-            locationId: p.locationId,
-            quantityOnHand: p.quantityOnHand,
-            reservedQuantity: p.reservedQuantity,
-            updatedAt: nowIso,
-          };
-        }),
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'UPDATE_PRODUCT',
-            entityType: 'PRODUCT',
-            entityId: id,
-            summary: auditSummary,
+        const nowIso = new Date().toISOString();
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            products: latest.products.map((p) => {
+              if (p.id !== id) return p;
+              return {
+                ...p,
+                ...patch,
+                id: p.id,
+                shopId: p.shopId,
+                sku: p.sku.trim().toUpperCase(),
+                name: patch.name !== undefined ? patch.name.trim() : p.name,
+                locationId: p.locationId,
+                quantityOnHand: p.quantityOnHand,
+                reservedQuantity: p.reservedQuantity,
+                updatedAt: nowIso,
+              };
+            }),
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'UPDATE_PRODUCT',
+                entityType: 'PRODUCT',
+                entityId: id,
+                summary: auditSummary,
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+          result: {},
+        };
+      }),
+    [runMutation]
   );
 
   const archiveProduct = useCallback(
-    (id: string, targetStatus: 'Archived' | 'Active' = 'Archived') => {
-      const cur = stateRef.current;
-      if (!can('ARCHIVE_PRODUCT')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot archive products.` };
-      }
-      const existing = cur.products.find((p) => p.id === id);
-      if (!existing) return { ok: false as const, error: 'Product not found.' };
+    (id: string, targetStatus: 'Archived' | 'Active' = 'Archived') =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'ARCHIVE_PRODUCT')) {
+          return { ok: false, error: `Role "${user.role}" cannot archive products.` };
+        }
+        const existing = latest.products.find((p) => p.id === id);
+        if (!existing) return { ok: false, error: 'Product not found.' };
 
-      if (targetStatus !== 'Archived' && targetStatus !== 'Active') {
-        return { ok: false as const, error: `Invalid target status "${String(targetStatus)}".` };
-      }
-      if (targetStatus === 'Archived' && existing.reservedQuantity > 0) {
+        if (targetStatus !== 'Archived' && targetStatus !== 'Active') {
+          return { ok: false, error: `Invalid target status "${String(targetStatus)}".` };
+        }
+        if (targetStatus === 'Archived' && existing.reservedQuantity > 0) {
+          return {
+            ok: false,
+            error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) remain reserved. Release or consume reservations first.`,
+          };
+        }
+        if (existing.status === targetStatus) {
+          return { ok: true, skipPersist: true, nextState: latest, result: {} };
+        }
+
+        const nowIso = new Date().toISOString();
         return {
-          ok: false as const,
-          error: `Cannot archive ${existing.sku}: ${existing.reservedQuantity} unit(s) remain reserved. Release or consume reservations first.`,
-        };
-      }
-      // Idempotent: repeated calls (e.g., double-click) never toggle back
-      if (existing.status === targetStatus) {
-        return { ok: true as const };
-      }
-
-      const nowIso = new Date().toISOString();
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        products: prev.products.map((p) =>
-          p.id === id ? { ...p, status: targetStatus, updatedAt: nowIso } : p
-        ),
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: targetStatus === 'Archived' ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
-            entityType: 'PRODUCT',
-            entityId: id,
-            summary: `${targetStatus === 'Archived' ? 'Archived' : 'Restored'} SKU ${existing.sku}`,
+          ok: true,
+          nextState: {
+            ...latest,
+            products: latest.products.map((p) =>
+              p.id === id ? { ...p, status: targetStatus, updatedAt: nowIso } : p
+            ),
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: targetStatus === 'Archived' ? 'ARCHIVE_PRODUCT' : 'RESTORE_PRODUCT',
+                entityType: 'PRODUCT',
+                entityId: id,
+                summary: `${targetStatus === 'Archived' ? 'Archived' : 'Restored'} SKU ${existing.sku}`,
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+          result: {},
+        };
+      }),
+    [runMutation]
   );
 
   const importProductsBatch = useCallback(
-    (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) => {
-      const cur = stateRef.current;
-      if (!can('IMPORT_CSV')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot import CSV inventories.` };
-      }
-      if (items.length === 0) {
-        return { ok: false as const, error: 'No product rows provided for import.' };
-      }
-      const nowIso = new Date().toISOString();
-      const existingSkus = new Set(cur.products.map((p) => p.sku.trim().toUpperCase()));
-      const newProducts: Product[] = [];
-      const openingMovements: StockMovement[] = [];
+    (items: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>[]) =>
+      runMutation<{ count: number; noOp?: boolean; message?: string }>((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'IMPORT_CSV')) {
+          return { ok: false, error: `Role "${user.role}" cannot import CSV inventories.` };
+        }
+        if (items.length === 0) {
+          return { ok: false, error: 'No product rows provided for import.' };
+        }
+        const nowIso = new Date().toISOString();
+        const existingSkus = new Set(latest.products.map((p) => p.sku.trim().toUpperCase()));
+        const newProducts: Product[] = [];
+        const openingMovements: StockMovement[] = [];
+        let skippedDuplicates = 0;
 
-      for (const item of items) {
-        const sku = (item.sku ?? '').trim().toUpperCase();
-        const name = (item.name ?? '').trim();
-        if (!sku || !name) {
-          return { ok: false as const, error: 'Every imported product must include a valid SKU and Name.' };
-        }
-        if (!VALID_PRODUCT_CATEGORIES.has(item.category)) {
-          return { ok: false as const, error: `SKU ${sku}: Invalid category "${String(item.category)}".` };
-        }
-        if (!VALID_PRODUCT_UNITS.has(item.unitOfMeasure)) {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Invalid unit of measure "${String(item.unitOfMeasure)}".`,
+        for (const item of items) {
+          const sku = (item.sku ?? '').trim().toUpperCase();
+          const name = (item.name ?? '').trim();
+          if (!sku || !name) {
+            return { ok: false, error: 'Every imported product must include a valid SKU and Name.' };
+          }
+          if (!VALID_PRODUCT_CATEGORIES.has(item.category)) {
+            return { ok: false, error: `SKU ${sku}: Invalid category "${String(item.category)}".` };
+          }
+          if (!VALID_PRODUCT_UNITS.has(item.unitOfMeasure)) {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Invalid unit of measure "${String(item.unitOfMeasure)}".`,
+            };
+          }
+          if (!item.supplierId || !latest.suppliers.some((s) => s.id === item.supplierId)) {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Unknown supplier "${String(item.supplierId)}".`,
+            };
+          }
+          if (!item.locationId || !latest.locations.some((l) => l.id === item.locationId)) {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Unknown shop location "${String(item.locationId)}".`,
+            };
+          }
+          if (item.status !== 'Active' && item.status !== 'Archived') {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Invalid product status "${String(item.status)}".`,
+            };
+          }
+          if (item.status === 'Archived' && item.reservedQuantity > 0) {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Cannot import an Archived product with reserved units (${item.reservedQuantity}).`,
+            };
+          }
+          const validation = validateProductValues(item);
+          if (!validation.valid) {
+            return { ok: false, error: `SKU ${sku}: ${validation.error}` };
+          }
+          if (
+            isDiscreteUnit(item.unitOfMeasure) &&
+            (!Number.isInteger(item.quantityOnHand) || !Number.isInteger(item.reservedQuantity))
+          ) {
+            return {
+              ok: false,
+              error: `SKU ${sku}: Quantities for "${item.unitOfMeasure}" must be whole numbers.`,
+            };
+          }
+          if (existingSkus.has(sku)) {
+            skippedDuplicates += 1;
+            continue;
+          }
+          existingSkus.add(sku);
+          const created: Product = {
+            ...item,
+            id: createUniqueId('prd'),
+            shopId: latest.settings.shopId,
+            sku,
+            name,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            isDemoData: latest.settings.isDemoDataset,
           };
-        }
-        if (!item.supplierId || !cur.suppliers.some((s) => s.id === item.supplierId)) {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Unknown supplier "${String(item.supplierId)}".`,
-          };
-        }
-        if (!item.locationId || !cur.locations.some((l) => l.id === item.locationId)) {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Unknown shop location "${String(item.locationId)}".`,
-          };
-        }
-        if (item.status !== 'Active' && item.status !== 'Archived') {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Invalid product status "${String(item.status)}".`,
-          };
-        }
-        if (item.status === 'Archived' && item.reservedQuantity > 0) {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Cannot import an Archived product with reserved units (${item.reservedQuantity}).`,
-          };
-        }
-        const validation = validateProductValues(item);
-        if (!validation.valid) {
-          return { ok: false as const, error: `SKU ${sku}: ${validation.error}` };
-        }
-        if (
-          isDiscreteUnit(item.unitOfMeasure) &&
-          (!Number.isInteger(item.quantityOnHand) || !Number.isInteger(item.reservedQuantity))
-        ) {
-          return {
-            ok: false as const,
-            error: `SKU ${sku}: Quantities for "${item.unitOfMeasure}" must be whole numbers.`,
-          };
-        }
-        if (existingSkus.has(sku)) continue;
-        existingSkus.add(sku);
-        const created: Product = {
-          ...item,
-          id: makeUniqueId('prd'),
-          shopId: cur.settings.shopId,
-          sku,
-          name,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          isDemoData: cur.settings.isDemoDataset,
-        };
-        newProducts.push(created);
+          newProducts.push(created);
 
-        if (created.quantityOnHand > 0) {
-          openingMovements.push({
-            id: makeUniqueId('mov'),
-            shopId: cur.settings.shopId,
-            locationId: created.locationId,
-            productId: created.id,
-            sku: created.sku,
-            productName: created.name,
-            type: 'STOCK_ADJUSTMENT',
-            quantityDelta: created.quantityOnHand,
-            absoluteQuantity: created.quantityOnHand,
-            previousOnHand: 0,
-            newOnHand: created.quantityOnHand,
-            previousReserved: 0,
-            newReserved: created.reservedQuantity,
-            unitCostCad: created.purchaseCostCad,
-            occurredAt: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            reason: 'Initial SKU opening physical count (CSV import)',
-            referenceType: 'CYCLE_COUNT',
-            referenceCode: 'CSV-IMPORT',
-            isDemoData: cur.settings.isDemoDataset,
-          });
+          if (created.quantityOnHand > 0) {
+            openingMovements.push({
+              id: createUniqueId('mov'),
+              shopId: latest.settings.shopId,
+              locationId: created.locationId,
+              productId: created.id,
+              sku: created.sku,
+              productName: created.name,
+              type: 'STOCK_ADJUSTMENT',
+              quantityDelta: created.quantityOnHand,
+              absoluteQuantity: created.quantityOnHand,
+              previousOnHand: 0,
+              newOnHand: created.quantityOnHand,
+              previousReserved: 0,
+              newReserved: created.reservedQuantity,
+              unitCostCad: created.purchaseCostCad,
+              occurredAt: nowIso,
+              userId: user.id,
+              userName: user.name,
+              reason: 'Initial SKU opening physical count (CSV import)',
+              referenceType: 'CYCLE_COUNT',
+              referenceCode: 'CSV-IMPORT',
+              isDemoData: latest.settings.isDemoDataset,
+            });
+          }
         }
-      }
 
-      if (newProducts.length === 0) {
-        return { ok: true as const, count: 0 };
-      }
+        if (newProducts.length === 0) {
+          return {
+            ok: true,
+            skipPersist: true,
+            nextState: latest,
+            result: {
+              count: 0,
+              noOp: true,
+              message: `Duplicate import skipped (no-op): ${skippedDuplicates} SKU(s) already exist in the ledger.`,
+            },
+          };
+        }
 
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        products: [...newProducts, ...prev.products],
-        movements: [...openingMovements, ...prev.movements],
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'CSV_IMPORT',
-            entityType: 'IMPORT',
-            entityId: makeUniqueId('csv'),
-            summary: `Imported ${newProducts.length} new SKU(s) via CSV (${openingMovements.length} opening stock movement(s))`,
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            products: [...newProducts, ...latest.products],
+            movements: [...openingMovements, ...latest.movements],
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'CSV_IMPORT',
+                entityType: 'IMPORT',
+                entityId: createUniqueId('csv'),
+                summary: `Imported ${newProducts.length} new SKU(s) via CSV (${openingMovements.length} opening stock movement(s))`,
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-
-      return { ok: true as const, count: newProducts.length };
-    },
-    [activeUser, can, commitState]
+          result: { count: newProducts.length, noOp: false },
+        };
+      }),
+    [runMutation]
   );
 
   const recordMovement = useCallback(
-    (input: RecordMovementInput) => {
-      if (!can('RECORD_MOVEMENT')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot record stock movements.` };
-      }
-      if (
-        (input.type === 'STOCK_ADJUSTMENT' || input.type === 'DAMAGED_WRITEOFF') &&
-        !can('ADJUST_STOCK')
-      ) {
+    (input: RecordMovementInput) =>
+      runMutation<{ noOp?: boolean; message?: string }>((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'RECORD_MOVEMENT')) {
+          return { ok: false, error: `Role "${user.role}" cannot record stock movements.` };
+        }
+        if (
+          (input.type === 'STOCK_ADJUSTMENT' || input.type === 'DAMAGED_WRITEOFF') &&
+          !canPerformAction(user.role, 'ADJUST_STOCK')
+        ) {
+          return {
+            ok: false,
+            error: `Role "${user.role}" requires manager approval to post adjustments or write-offs.`,
+          };
+        }
+
+        const idemKey = input.idempotencyKey?.trim();
+        if (idemKey && latest.processedIdempotencyKeys?.[idemKey]) {
+          return {
+            ok: true,
+            skipPersist: true,
+            nextState: latest,
+            result: {
+              noOp: true,
+              message: 'Duplicate submission ignored (no-op): stock movement was already posted.',
+            },
+          };
+        }
+
+        const result = applyStockMovement(latest, input);
+        if ('error' in result) {
+          return { ok: false, error: result.error };
+        }
+
         return {
-          ok: false as const,
-          error: `Role "${activeUser.role}" requires manager approval to post adjustments or write-offs.`,
+          ok: true,
+          nextState: {
+            ...result.nextState,
+            processedIdempotencyKeys: withRecordedIdempotencyKey(
+              latest.processedIdempotencyKeys,
+              idemKey,
+              result.movement.id
+            ),
+          },
+          result: { noOp: false },
         };
-      }
-
-      const result = applyStockMovement(stateRef.current, input);
-      if ('error' in result) {
-        return { ok: false as const, error: result.error };
-      }
-      const saveRes = commitState(result.nextState);
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-      return { ok: true as const };
-    },
-    [activeUser.role, can, commitState]
+      }),
+    [runMutation]
   );
-
-  const generateNextPoNumber = useCallback((purchaseOrders: PurchaseOrder[]): string => {
-    const year = new Date().getFullYear();
-    const prefix = `PO-${year}-`;
-    const existingSet = new Set(purchaseOrders.map((po) => po.poNumber.toUpperCase()));
-    let maxSeq = 0;
-
-    for (const po of purchaseOrders) {
-      const match = /^PO-(\d{4})-(\d+)$/i.exec(po.poNumber.trim());
-      if (!match) continue;
-      const poYear = Number(match[1]);
-      const seq = Number(match[2]);
-      if (poYear === year && Number.isFinite(seq) && seq > maxSeq) {
-        maxSeq = seq;
-      }
-    }
-
-    let candidate = maxSeq + 1;
-    while (existingSet.has(`${prefix}${String(candidate).padStart(3, '0')}`)) {
-      candidate++;
-    }
-    return `${prefix}${String(candidate).padStart(3, '0')}`;
-  }, []);
 
   const createPurchaseOrder = useCallback(
-    (input: CreatePoInput) => {
-      const cur = stateRef.current;
-      if (!can('CREATE_PO')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot create purchase orders.` };
-      }
-      const supplier = cur.suppliers.find((s) => s.id === input.supplierId);
-      if (!supplier) {
-        return { ok: false as const, error: 'Please select a valid supplier.' };
-      }
-      const poLocation = cur.locations.find((loc) => loc.id === input.locationId);
-      if (!poLocation) {
-        return { ok: false as const, error: 'Please select a valid receiving location.' };
-      }
-      if (!input.expectedDeliveryDate?.trim() || !isValidExpectedDeliveryDate(input.expectedDeliveryDate)) {
-        return {
-          ok: false as const,
-          error: 'Expected delivery date must be a valid calendar date (YYYY-MM-DD).',
-        };
-      }
-      if (input.lines.length === 0) {
-        return { ok: false as const, error: 'Purchase order must include at least one line item.' };
-      }
-
-      const lines: PurchaseOrderLine[] = [];
-      const seenProductIds = new Set<string>();
-
-      for (let i = 0; i < input.lines.length; i++) {
-        const l = input.lines[i];
-        const lineNum = i + 1;
-
-        if (!l.productId || !l.productId.trim()) {
-          return { ok: false as const, error: `Line ${lineNum}: Please select a product SKU.` };
-        }
-        const prod = cur.products.find((p) => p.id === l.productId);
-        if (!prod) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum}: Unknown product (${l.productId}) not found in inventory ledger.`,
-          };
-        }
-        if (prod.status === 'Archived') {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Archived products cannot be added to a purchase order.`,
-          };
-        }
-        if (seenProductIds.has(prod.id)) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Duplicate line for the same product. Please combine duplicate lines into one.`,
-          };
-        }
-        seenProductIds.add(prod.id);
-
-        if (prod.supplierId !== supplier.id) {
-          const prodSupplierName =
-            cur.suppliers.find((s) => s.id === prod.supplierId)?.name ?? 'another supplier';
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Product supplier (${prodSupplierName}) differs from PO supplier (${supplier.name}).`,
-          };
-        }
-        if (prod.locationId !== input.locationId) {
-          const prodLocCode =
-            cur.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Product location (${prodLocCode}) differs from PO location (${poLocation.code}).`,
-          };
+    (input: CreatePoInput) =>
+      runMutation<{ po: PurchaseOrder; noOp?: boolean; message?: string }>((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'CREATE_PO')) {
+          return { ok: false, error: `Role "${user.role}" cannot create purchase orders.` };
         }
 
+        const idemKey = input.idempotencyKey?.trim();
+        const existingPoId = idemKey ? latest.processedIdempotencyKeys?.[idemKey] : undefined;
+        if (existingPoId) {
+          const existingPo = latest.purchaseOrders.find((p) => p.id === existingPoId);
+          if (existingPo) {
+            return {
+              ok: true,
+              skipPersist: true,
+              nextState: latest,
+              result: {
+                po: existingPo,
+                noOp: true,
+                message: `Duplicate submission ignored (no-op): ${existingPo.poNumber} was already created.`,
+              },
+            };
+          }
+        }
+
+        const supplier = latest.suppliers.find((s) => s.id === input.supplierId);
+        if (!supplier) {
+          return { ok: false, error: 'Please select a valid supplier.' };
+        }
+        const poLocation = latest.locations.find((loc) => loc.id === input.locationId);
+        if (!poLocation) {
+          return { ok: false, error: 'Please select a valid receiving location.' };
+        }
         if (
-          !Number.isFinite(l.orderedQty) ||
-          Number.isNaN(l.orderedQty) ||
-          l.orderedQty <= 0 ||
-          l.orderedQty > MAX_QUANTITY
+          !input.expectedDeliveryDate?.trim() ||
+          !isValidExpectedDeliveryDate(input.expectedDeliveryDate)
         ) {
           return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Order quantity must be > 0 and <= ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
+            ok: false,
+            error: 'Expected delivery date must be a valid calendar date (YYYY-MM-DD).',
           };
         }
-        if (isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(l.orderedQty)) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Quantity for unit "${prod.unitOfMeasure}" must be a whole number.`,
-          };
+        if (input.lines.length === 0) {
+          return { ok: false, error: 'Purchase order must include at least one line item.' };
         }
 
-        if (
-          !Number.isFinite(l.unitCostCad) ||
-          Number.isNaN(l.unitCostCad) ||
-          l.unitCostCad < 0 ||
-          l.unitCostCad > MAX_COST_CAD
-        ) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Unit cost (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
-          };
-        }
-        if (!Number.isFinite(l.orderedQty * l.unitCostCad)) {
-          return {
-            ok: false as const,
-            error: `Line ${lineNum} (${prod.sku}): Line subtotal overflows finite currency range.`,
-          };
-        }
+        const lines: PurchaseOrderLine[] = [];
+        const seenProductIds = new Set<string>();
 
-        lines.push({
-          id: makeUniqueId(`pol-${i}`),
-          productId: prod.id,
-          sku: prod.sku,
-          productName: prod.name,
-          orderedQty: l.orderedQty,
-          receivedQty: 0,
-          unitCostCad: l.unitCostCad,
-        });
-      }
+        for (let i = 0; i < input.lines.length; i++) {
+          const l = input.lines[i];
+          const lineNum = i + 1;
 
-      const nowIso = new Date().toISOString();
-      const poNumber = generateNextPoNumber(cur.purchaseOrders);
-      const po: PurchaseOrder = {
-        id: makeUniqueId('po'),
-        shopId: cur.settings.shopId,
-        locationId: input.locationId,
-        poNumber,
-        supplierId: supplier.id,
-        supplierName: supplier.name,
-        status: 'Draft',
-        createdAt: nowIso,
-        expectedDeliveryDate: input.expectedDeliveryDate.trim(),
-        notes: input.notes.trim(),
-        taxRate: cur.settings.taxConfig.totalRate,
-        lines,
-        createdBy: activeUser.name,
-        source: input.source,
-        isDemoData: cur.settings.isDemoDataset,
-      };
-
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        purchaseOrders: [po, ...prev.purchaseOrders],
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'CREATE_PO_DRAFT',
-            entityType: 'PURCHASE_ORDER',
-            entityId: po.id,
-            summary: `Created Draft ${po.poNumber} for ${supplier.name} (${lines.length} line items)`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-
-      return { ok: true as const, po };
-    },
-    [activeUser, can, commitState, generateNextPoNumber]
-  );
-
-  const transitionPoStatus = useCallback(
-    (poId: string, nextStatus: PurchaseOrderStatus) => {
-      const cur = stateRef.current;
-      if ((nextStatus === 'Approved' || nextStatus === 'Ordered' || nextStatus === 'Cancelled') && !can('APPROVE_PO')) {
-        return {
-          ok: false as const,
-          error: `Role "${activeUser.role}" cannot approve or submit purchase orders.`,
-        };
-      }
-      const existing = cur.purchaseOrders.find((p) => p.id === poId);
-      if (!existing) return { ok: false as const, error: 'Purchase order not found.' };
-
-      if (nextStatus === 'Partially Received' || nextStatus === 'Received') {
-        return {
-          ok: false as const,
-          error: `Cannot manually set ${existing.poNumber} to "${nextStatus}". Receiving statuses are set only when stock is received.`,
-        };
-      }
-
-      const ALLOWED_MANUAL_TRANSITIONS: Record<PurchaseOrderStatus, PurchaseOrderStatus[]> = {
-        Draft: ['Approved', 'Cancelled'],
-        Approved: ['Ordered', 'Cancelled'],
-        Ordered: ['Cancelled'],
-        'Partially Received': [],
-        Received: [],
-        Cancelled: [],
-      };
-
-      const allowed = ALLOWED_MANUAL_TRANSITIONS[existing.status];
-      if (!allowed.includes(nextStatus)) {
-        return {
-          ok: false as const,
-          error: `Illegal status transition for ${existing.poNumber}: "${existing.status}" cannot change to "${nextStatus}".`,
-        };
-      }
-
-      const nowIso = new Date().toISOString();
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        purchaseOrders: prev.purchaseOrders.map((p) => {
-          if (p.id !== poId) return p;
-          return {
-            ...p,
-            status: nextStatus,
-            approvedAt: nextStatus === 'Approved' ? nowIso : p.approvedAt,
-            approvedBy: nextStatus === 'Approved' ? activeUser.name : p.approvedBy,
-            orderedAt: nextStatus === 'Ordered' ? nowIso : p.orderedAt,
-          };
-        }),
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: `PO_STATUS_${nextStatus.toUpperCase()}`,
-            entityType: 'PURCHASE_ORDER',
-            entityId: poId,
-            summary: `Updated ${existing.poNumber} status: ${existing.status} → ${nextStatus}`,
-          },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
-  );
-
-  const receivePoQuantities = useCallback(
-    (poId: string, receivedByLine: Record<string, number>) => {
-      const cur = stateRef.current;
-      if (!can('RECEIVE_PO')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot receive shipments.` };
-      }
-      const existingPo = cur.purchaseOrders.find((p) => p.id === poId);
-      if (!existingPo) return { ok: false as const, error: 'Purchase order not found.' };
-
-      if (existingPo.status !== 'Ordered' && existingPo.status !== 'Partially Received') {
-        return {
-          ok: false as const,
-          error: `Cannot receive ${existingPo.poNumber}: PO status is "${existingPo.status}". Only "Ordered" or "Partially Received" purchase orders can be received.`,
-        };
-      }
-
-      const validatedQuantities: Record<string, number> = {};
-      let totalRequested = 0;
-
-      // Pre-validate every line atomically before applying any inventory movement
-      for (const line of existingPo.lines) {
-        const remaining = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
-        const hasInput = Object.prototype.hasOwnProperty.call(receivedByLine, line.id);
-        const rawQty = hasInput ? receivedByLine[line.id] : 0;
-
-        if (!Number.isFinite(rawQty) || Number.isNaN(rawQty)) {
-          return {
-            ok: false as const,
-            error: `Invalid receiving quantity for SKU ${line.sku}.`,
-          };
-        }
-        if (rawQty < 0) {
-          return {
-            ok: false as const,
-            error: `Receiving quantity for SKU ${line.sku} cannot be negative.`,
-          };
-        }
-        if (rawQty > MAX_QUANTITY) {
-          return {
-            ok: false as const,
-            error: `Receiving quantity for SKU ${line.sku} cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
-          };
-        }
-        if (rawQty > remaining) {
-          return {
-            ok: false as const,
-            error: `Cannot receive ${rawQty} for SKU ${line.sku}; only ${remaining} unit(s) remaining on ${existingPo.poNumber}.`,
-          };
-        }
-
-        if (remaining > 0 || rawQty > 0) {
-          const prod = cur.products.find((p) => p.id === line.productId);
+          if (!l.productId || !l.productId.trim()) {
+            return { ok: false, error: `Line ${lineNum}: Please select a product SKU.` };
+          }
+          const prod = latest.products.find((p) => p.id === l.productId);
           if (!prod) {
             return {
-              ok: false as const,
-              error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} was not found in the inventory ledger.`,
+              ok: false,
+              error: `Line ${lineNum}: Unknown product (${l.productId}) not found in inventory ledger.`,
             };
           }
           if (prod.status === 'Archived') {
             return {
-              ok: false as const,
-              error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} is archived. Restore it before receiving stock.`,
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Archived products cannot be added to a purchase order.`,
             };
           }
-          if (rawQty > 0 && isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(rawQty)) {
+          if (seenProductIds.has(prod.id)) {
             return {
-              ok: false as const,
-              error: `Receiving quantity for SKU ${line.sku} (${prod.unitOfMeasure}) must be a whole number.`,
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Duplicate line for the same product. Please combine duplicate lines into one.`,
             };
           }
-        }
+          seenProductIds.add(prod.id);
 
-        validatedQuantities[line.id] = rawQty;
-        totalRequested += rawQty;
-      }
-
-      if (totalRequested <= 0) {
-        return { ok: false as const, error: 'Enter at least one quantity to receive.' };
-      }
-
-      let workingState = cur;
-      let totalReceivedNow = 0;
-      const updatedLines: PurchaseOrderLine[] = [];
-
-      for (const line of existingPo.lines) {
-        const qtyNow = validatedQuantities[line.id] ?? 0;
-        let applied = 0;
-
-        if (qtyNow > 0) {
-          const moveRes = applyStockMovement(workingState, {
-            productId: line.productId,
-            type: 'PURCHASE_RECEIVED',
-            quantity: qtyNow,
-            reason: `Received against ${existingPo.poNumber} from ${existingPo.supplierName}`,
-            referenceType: 'PO',
-            referenceCode: existingPo.poNumber,
-            locationId: existingPo.locationId,
-          });
-          if ('error' in moveRes) {
-            return { ok: false as const, error: moveRes.error };
+          if (prod.supplierId !== supplier.id) {
+            const prodSupplierName =
+              latest.suppliers.find((s) => s.id === prod.supplierId)?.name ?? 'another supplier';
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Product supplier (${prodSupplierName}) differs from PO supplier (${supplier.name}).`,
+            };
           }
-          workingState = moveRes.nextState;
-          applied = moveRes.movement.quantityDelta;
-          totalReceivedNow += applied;
+          if (prod.locationId !== input.locationId) {
+            const prodLocCode =
+              latest.locations.find((loc) => loc.id === prod.locationId)?.code ?? prod.locationId;
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Product location (${prodLocCode}) differs from PO location (${poLocation.code}).`,
+            };
+          }
+
+          if (
+            !Number.isFinite(l.orderedQty) ||
+            Number.isNaN(l.orderedQty) ||
+            l.orderedQty <= 0 ||
+            l.orderedQty > MAX_QUANTITY
+          ) {
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Order quantity must be > 0 and <= ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
+            };
+          }
+          if (isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(l.orderedQty)) {
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Quantity for unit "${prod.unitOfMeasure}" must be a whole number.`,
+            };
+          }
+
+          if (
+            !Number.isFinite(l.unitCostCad) ||
+            Number.isNaN(l.unitCostCad) ||
+            l.unitCostCad < 0 ||
+            l.unitCostCad > MAX_COST_CAD
+          ) {
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Unit cost (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
+            };
+          }
+          if (!Number.isFinite(l.orderedQty * l.unitCostCad)) {
+            return {
+              ok: false,
+              error: `Line ${lineNum} (${prod.sku}): Line subtotal overflows finite currency range.`,
+            };
+          }
+
+          lines.push({
+            id: createUniqueId('pol'),
+            productId: prod.id,
+            sku: prod.sku,
+            productName: prod.name,
+            orderedQty: l.orderedQty,
+            receivedQty: 0,
+            unitCostCad: l.unitCostCad,
+          });
         }
 
-        updatedLines.push({
-          ...line,
-          receivedQty: Math.round((line.receivedQty + applied) * 1e6) / 1e6,
-        });
-      }
+        const nowIso = new Date().toISOString();
+        const { poNumber, nextPoNumberByYear } = allocateNextPoNumber(latest);
+        const po: PurchaseOrder = {
+          id: createUniqueId('po'),
+          shopId: latest.settings.shopId,
+          locationId: input.locationId,
+          poNumber,
+          supplierId: supplier.id,
+          supplierName: supplier.name,
+          status: 'Draft',
+          createdAt: nowIso,
+          expectedDeliveryDate: input.expectedDeliveryDate.trim(),
+          notes: input.notes.trim(),
+          taxRate: latest.settings.taxConfig.totalRate,
+          lines,
+          createdBy: user.name,
+          source: input.source,
+          isDemoData: latest.settings.isDemoDataset,
+        };
 
-      if (totalReceivedNow <= 0) {
-        return { ok: false as const, error: 'Enter at least one quantity to receive.' };
-      }
-
-      const allReceived = updatedLines.every((l) => l.receivedQty + 1e-6 >= l.orderedQty);
-      const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
-      const nowIso = new Date().toISOString();
-
-      const saveRes = commitState({
-        ...workingState,
-        purchaseOrders: workingState.purchaseOrders.map((p) =>
-          p.id === poId
-            ? {
-                ...p,
-                lines: updatedLines,
-                status: nextStatus,
-                receivedAt: allReceived ? nowIso : p.receivedAt,
-              }
-            : p
-        ),
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: workingState.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'RECEIVE_PO',
-            entityType: 'PURCHASE_ORDER',
-            entityId: poId,
-            summary: `Received ${totalReceivedNow} unit(s) on ${existingPo.poNumber} (${nextStatus})`,
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            nextPoNumberByYear,
+            processedIdempotencyKeys: withRecordedIdempotencyKey(
+              latest.processedIdempotencyKeys,
+              idemKey,
+              po.id
+            ),
+            purchaseOrders: [po, ...latest.purchaseOrders],
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'CREATE_PO_DRAFT',
+                entityType: 'PURCHASE_ORDER',
+                entityId: po.id,
+                summary: `Created Draft ${po.poNumber} for ${supplier.name} (${lines.length} line items)`,
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...workingState.auditLogs,
-        ],
-      });
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
+          result: { po, noOp: false },
+        };
+      }),
+    [runMutation]
+  );
 
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+  const transitionPoStatus = useCallback(
+    (poId: string, nextStatus: PurchaseOrderStatus) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (
+          (nextStatus === 'Approved' || nextStatus === 'Ordered' || nextStatus === 'Cancelled') &&
+          !canPerformAction(user.role, 'APPROVE_PO')
+        ) {
+          return {
+            ok: false,
+            error: `Role "${user.role}" cannot approve or submit purchase orders.`,
+          };
+        }
+        const existing = latest.purchaseOrders.find((p) => p.id === poId);
+        if (!existing) return { ok: false, error: 'Purchase order not found.' };
+
+        if (nextStatus === 'Partially Received' || nextStatus === 'Received') {
+          return {
+            ok: false,
+            error: `Cannot manually set ${existing.poNumber} to "${nextStatus}". Receiving statuses are set only when stock is received.`,
+          };
+        }
+
+        const ALLOWED_MANUAL_TRANSITIONS: Record<PurchaseOrderStatus, PurchaseOrderStatus[]> = {
+          Draft: ['Approved', 'Cancelled'],
+          Approved: ['Ordered', 'Cancelled'],
+          Ordered: ['Cancelled'],
+          'Partially Received': [],
+          Received: [],
+          Cancelled: [],
+        };
+
+        const allowed = ALLOWED_MANUAL_TRANSITIONS[existing.status];
+        if (!allowed.includes(nextStatus)) {
+          return {
+            ok: false,
+            error: `Illegal status transition for ${existing.poNumber}: "${existing.status}" cannot change to "${nextStatus}".`,
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            purchaseOrders: latest.purchaseOrders.map((p) => {
+              if (p.id !== poId) return p;
+              return {
+                ...p,
+                status: nextStatus,
+                approvedAt: nextStatus === 'Approved' ? nowIso : p.approvedAt,
+                approvedBy: nextStatus === 'Approved' ? user.name : p.approvedBy,
+                orderedAt: nextStatus === 'Ordered' ? nowIso : p.orderedAt,
+              };
+            }),
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: `PO_STATUS_${nextStatus.toUpperCase()}`,
+                entityType: 'PURCHASE_ORDER',
+                entityId: poId,
+                summary: `Updated ${existing.poNumber} status: ${existing.status} → ${nextStatus}`,
+              },
+              ...latest.auditLogs,
+            ],
+          },
+          result: {},
+        };
+      }),
+    [runMutation]
+  );
+
+  const receivePoQuantities = useCallback(
+    (poId: string, receivedByLine: Record<string, number>, idempotencyKey?: string) =>
+      runMutation<{ noOp?: boolean; message?: string }>((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'RECEIVE_PO')) {
+          return { ok: false, error: `Role "${user.role}" cannot receive shipments.` };
+        }
+
+        const idemKey = idempotencyKey?.trim();
+        if (idemKey && latest.processedIdempotencyKeys?.[idemKey]) {
+          return {
+            ok: true,
+            skipPersist: true,
+            nextState: latest,
+            result: {
+              noOp: true,
+              message: 'Duplicate receipt ignored (no-op): shipment quantities were already posted.',
+            },
+          };
+        }
+
+        const existingPo = latest.purchaseOrders.find((p) => p.id === poId);
+        if (!existingPo) return { ok: false, error: 'Purchase order not found.' };
+
+        if (existingPo.status !== 'Ordered' && existingPo.status !== 'Partially Received') {
+          return {
+            ok: false,
+            error: `Cannot receive ${existingPo.poNumber}: PO status is "${existingPo.status}". Only "Ordered" or "Partially Received" purchase orders can be received.`,
+          };
+        }
+
+        const validatedQuantities: Record<string, number> = {};
+        let totalRequested = 0;
+
+        for (const line of existingPo.lines) {
+          const remaining = Math.max(0, Math.round((line.orderedQty - line.receivedQty) * 1e6) / 1e6);
+          const hasInput = Object.prototype.hasOwnProperty.call(receivedByLine, line.id);
+          const rawQty = hasInput ? receivedByLine[line.id] : 0;
+
+          if (!Number.isFinite(rawQty) || Number.isNaN(rawQty)) {
+            return {
+              ok: false,
+              error: `Invalid receiving quantity for SKU ${line.sku}.`,
+            };
+          }
+          if (rawQty < 0) {
+            return {
+              ok: false,
+              error: `Receiving quantity for SKU ${line.sku} cannot be negative.`,
+            };
+          }
+          if (rawQty > MAX_QUANTITY) {
+            return {
+              ok: false,
+              error: `Receiving quantity for SKU ${line.sku} cannot exceed ${MAX_QUANTITY.toLocaleString('en-CA')}.`,
+            };
+          }
+          if (rawQty > remaining) {
+            return {
+              ok: false,
+              error: `Cannot receive ${rawQty} for SKU ${line.sku}; only ${remaining} unit(s) remaining on ${existingPo.poNumber}.`,
+            };
+          }
+
+          if (remaining > 0 || rawQty > 0) {
+            const prod = latest.products.find((p) => p.id === line.productId);
+            if (!prod) {
+              return {
+                ok: false,
+                error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} was not found in the inventory ledger.`,
+              };
+            }
+            if (prod.status === 'Archived') {
+              return {
+                ok: false,
+                error: `Cannot receive ${existingPo.poNumber}: SKU ${line.sku} is archived. Restore it before receiving stock.`,
+              };
+            }
+            if (rawQty > 0 && isDiscreteUnit(prod.unitOfMeasure) && !Number.isInteger(rawQty)) {
+              return {
+                ok: false,
+                error: `Receiving quantity for SKU ${line.sku} (${prod.unitOfMeasure}) must be a whole number.`,
+              };
+            }
+          }
+
+          validatedQuantities[line.id] = rawQty;
+          totalRequested += rawQty;
+        }
+
+        if (totalRequested <= 0) {
+          return { ok: false, error: 'Enter at least one quantity to receive.' };
+        }
+
+        let workingState = latest;
+        let totalReceivedNow = 0;
+        const updatedLines: PurchaseOrderLine[] = [];
+
+        for (const line of existingPo.lines) {
+          const qtyNow = validatedQuantities[line.id] ?? 0;
+          let applied = 0;
+
+          if (qtyNow > 0) {
+            const moveRes = applyStockMovement(workingState, {
+              productId: line.productId,
+              type: 'PURCHASE_RECEIVED',
+              quantity: qtyNow,
+              reason: `Received against ${existingPo.poNumber} from ${existingPo.supplierName}`,
+              referenceType: 'PO',
+              referenceCode: existingPo.poNumber,
+              locationId: existingPo.locationId,
+            });
+            if ('error' in moveRes) {
+              return { ok: false, error: moveRes.error };
+            }
+            workingState = moveRes.nextState;
+            applied = moveRes.movement.quantityDelta;
+            totalReceivedNow += applied;
+          }
+
+          updatedLines.push({
+            ...line,
+            receivedQty: Math.round((line.receivedQty + applied) * 1e6) / 1e6,
+          });
+        }
+
+        if (totalReceivedNow <= 0) {
+          return { ok: false, error: 'Enter at least one quantity to receive.' };
+        }
+
+        const allReceived = updatedLines.every((l) => l.receivedQty + 1e-6 >= l.orderedQty);
+        const nextStatus: PurchaseOrderStatus = allReceived ? 'Received' : 'Partially Received';
+        const nowIso = new Date().toISOString();
+
+        return {
+          ok: true,
+          nextState: {
+            ...workingState,
+            processedIdempotencyKeys: withRecordedIdempotencyKey(
+              workingState.processedIdempotencyKeys,
+              idemKey,
+              poId
+            ),
+            purchaseOrders: workingState.purchaseOrders.map((p) =>
+              p.id === poId
+                ? {
+                    ...p,
+                    lines: updatedLines,
+                    status: nextStatus,
+                    receivedAt: allReceived ? nowIso : p.receivedAt,
+                  }
+                : p
+            ),
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: workingState.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'RECEIVE_PO',
+                entityType: 'PURCHASE_ORDER',
+                entityId: poId,
+                summary: `Received ${totalReceivedNow} unit(s) on ${existingPo.poNumber} (${nextStatus})`,
+              },
+              ...workingState.auditLogs,
+            ],
+          },
+          result: { noOp: false },
+        };
+      }),
+    [runMutation]
   );
 
   const addOrUpdateSupplier = useCallback(
-    (supplierInput: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) => {
-      const cur = stateRef.current;
-      if (!can('EDIT_SUPPLIER')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot edit suppliers.` };
-      }
-      const trimmedName = (supplierInput.name ?? '').trim();
-      if (!trimmedName) {
-        return { ok: false as const, error: 'Supplier name is required.' };
-      }
-      const lead = supplierInput.leadTimeDays;
-      if (
-        !Number.isFinite(lead) ||
-        Number.isNaN(lead) ||
-        !Number.isInteger(lead) ||
-        lead < 0 ||
-        lead > 365
-      ) {
-        return {
-          ok: false as const,
-          error: 'Lead time must be a whole number of days between 0 and 365.',
-        };
-      }
-      const minOrder = supplierInput.minimumOrderCad;
-      if (
-        !Number.isFinite(minOrder) ||
-        Number.isNaN(minOrder) ||
-        minOrder < 0 ||
-        minOrder > MAX_COST_CAD
-      ) {
-        return {
-          ok: false as const,
-          error: `Minimum order (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
-        };
-      }
-      if (supplierInput.province !== undefined && !(supplierInput.province in PROVINCIAL_TAX_PRESETS)) {
-        return {
-          ok: false as const,
-          error: `Invalid Canadian province/territory "${String(supplierInput.province)}".`,
-        };
-      }
-      const isUpdate = supplierInput.id !== undefined;
-      if (isUpdate && (!supplierInput.id?.trim() || !cur.suppliers.some((s) => s.id === supplierInput.id))) {
-        return { ok: false as const, error: 'Supplier record not found.' };
-      }
-
-      const normalizedInput = {
-        ...supplierInput,
-        name: trimmedName,
-        leadTimeDays: lead,
-        minimumOrderCad: Math.round(minOrder * 100) / 100,
-      };
-      const nowIso = new Date().toISOString();
-      if (isUpdate) {
-        const targetId = normalizedInput.id!;
-        const saveRes = commitState((prev) => ({
-          ...prev,
-          suppliers: prev.suppliers.map((s) =>
-            s.id === targetId
-              ? {
-                  ...s,
-                  ...normalizedInput,
-                  id: s.id,
-                  shopId: s.shopId,
-                  isDemoData: s.isDemoData,
-                }
-              : s
-          ),
-          auditLogs: [
-            {
-              id: makeUniqueId('aud'),
-              shopId: prev.settings.shopId,
-              timestamp: nowIso,
-              userId: activeUser.id,
-              userName: activeUser.name,
-              userRole: activeUser.role,
-              action: 'UPDATE_SUPPLIER',
-              entityType: 'SUPPLIER',
-              entityId: targetId,
-              summary: `Updated supplier ${normalizedInput.name}`,
-            },
-            ...prev.auditLogs,
-          ],
-        }));
-        if (!saveRes.ok) {
-          return { ok: false as const, error: saveRes.error };
+    (supplierInput: Omit<Supplier, 'id' | 'shopId' | 'isDemoData'> & { id?: string }) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_SUPPLIER')) {
+          return { ok: false, error: `Role "${user.role}" cannot edit suppliers.` };
         }
-      } else {
+        const trimmedName = (supplierInput.name ?? '').trim();
+        if (!trimmedName) {
+          return { ok: false, error: 'Supplier name is required.' };
+        }
+        const lead = supplierInput.leadTimeDays;
+        if (
+          !Number.isFinite(lead) ||
+          Number.isNaN(lead) ||
+          !Number.isInteger(lead) ||
+          lead < 0 ||
+          lead > 365
+        ) {
+          return {
+            ok: false,
+            error: 'Lead time must be a whole number of days between 0 and 365.',
+          };
+        }
+        const minOrder = supplierInput.minimumOrderCad;
+        if (
+          !Number.isFinite(minOrder) ||
+          Number.isNaN(minOrder) ||
+          minOrder < 0 ||
+          minOrder > MAX_COST_CAD
+        ) {
+          return {
+            ok: false,
+            error: `Minimum order (CAD) must be between 0 and ${MAX_COST_CAD.toLocaleString('en-CA')} CAD.`,
+          };
+        }
+        if (supplierInput.province !== undefined && !(supplierInput.province in PROVINCIAL_TAX_PRESETS)) {
+          return {
+            ok: false,
+            error: `Invalid Canadian province/territory "${String(supplierInput.province)}".`,
+          };
+        }
+        const isUpdate = supplierInput.id !== undefined;
+        if (isUpdate && (!supplierInput.id?.trim() || !latest.suppliers.some((s) => s.id === supplierInput.id))) {
+          return { ok: false, error: 'Supplier record not found.' };
+        }
+
+        const normalizedInput = {
+          ...supplierInput,
+          name: trimmedName,
+          leadTimeDays: lead,
+          minimumOrderCad: Math.round(minOrder * 100) / 100,
+        };
+        const nowIso = new Date().toISOString();
+        if (isUpdate) {
+          const targetId = normalizedInput.id!;
+          return {
+            ok: true,
+            nextState: {
+              ...latest,
+              suppliers: latest.suppliers.map((s) =>
+                s.id === targetId
+                  ? {
+                      ...s,
+                      ...normalizedInput,
+                      id: s.id,
+                      shopId: s.shopId,
+                      isDemoData: s.isDemoData,
+                    }
+                  : s
+              ),
+              auditLogs: [
+                {
+                  id: createUniqueId('aud'),
+                  shopId: latest.settings.shopId,
+                  timestamp: nowIso,
+                  userId: user.id,
+                  userName: user.name,
+                  userRole: user.role,
+                  action: 'UPDATE_SUPPLIER',
+                  entityType: 'SUPPLIER',
+                  entityId: targetId,
+                  summary: `Updated supplier ${normalizedInput.name}`,
+                },
+                ...latest.auditLogs,
+              ],
+            },
+            result: {},
+          };
+        }
+
         const newSup: Supplier = {
           ...normalizedInput,
-          id: makeUniqueId('sup'),
-          shopId: cur.settings.shopId,
-          isDemoData: cur.settings.isDemoDataset,
+          id: createUniqueId('sup'),
+          shopId: latest.settings.shopId,
+          isDemoData: latest.settings.isDemoDataset,
         };
-        const saveRes = commitState((prev) => ({
-          ...prev,
-          suppliers: [newSup, ...prev.suppliers],
-          auditLogs: [
-            {
-              id: makeUniqueId('aud'),
-              shopId: prev.settings.shopId,
-              timestamp: nowIso,
-              userId: activeUser.id,
-              userName: activeUser.name,
-              userRole: activeUser.role,
-              action: 'CREATE_SUPPLIER',
-              entityType: 'SUPPLIER',
-              entityId: newSup.id,
-              summary: `Added supplier ${newSup.name}`,
-            },
-            ...prev.auditLogs,
-          ],
-        }));
-        if (!saveRes.ok) {
-          return { ok: false as const, error: saveRes.error };
-        }
-      }
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            suppliers: [newSup, ...latest.suppliers],
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'CREATE_SUPPLIER',
+                entityType: 'SUPPLIER',
+                entityId: newSup.id,
+                summary: `Added supplier ${newSup.name}`,
+              },
+              ...latest.auditLogs,
+            ],
+          },
+          result: {},
+        };
+      }),
+    [runMutation]
   );
 
   const updateSettings = useCallback(
-    (patch: Partial<ShopSettings>) => {
-      const cur = stateRef.current;
-      if (!can('EDIT_SETTINGS')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot modify shop configuration.` };
-      }
-      if (patch.shopId !== undefined && patch.shopId !== cur.settings.shopId) {
-        return { ok: false as const, error: 'Shop ID is immutable and cannot be modified.' };
-      }
-      if (patch.shopName !== undefined && !patch.shopName.trim()) {
-        return { ok: false as const, error: 'Shop operating name cannot be blank.' };
-      }
-      if (patch.legalName !== undefined && !patch.legalName.trim()) {
-        return { ok: false as const, error: 'Legal entity name cannot be blank.' };
-      }
-      if (patch.currency !== undefined && patch.currency !== 'CAD') {
-        return { ok: false as const, error: 'Only CAD currency is supported.' };
-      }
-      if (patch.province !== undefined && !(patch.province in PROVINCIAL_TAX_PRESETS)) {
-        return {
-          ok: false as const,
-          error: `Invalid Canadian province/territory "${String(patch.province)}".`,
-        };
-      }
-      if (
-        patch.postalCode !== undefined &&
-        !CANADIAN_POSTAL_REGEX.test(formatCanadianPostalCode(patch.postalCode))
-      ) {
-        return {
-          ok: false as const,
-          error: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
-        };
-      }
-      if (patch.taxConfig !== undefined) {
-        const tc = patch.taxConfig;
-        if (!tc || typeof tc !== 'object') {
-          return { ok: false as const, error: 'Invalid tax configuration.' };
+    (patch: Partial<ShopSettings>) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_SETTINGS')) {
+          return { ok: false, error: `Role "${user.role}" cannot modify shop configuration.` };
         }
-        if (!(tc.province in PROVINCIAL_TAX_PRESETS)) {
+        if (patch.shopId !== undefined && patch.shopId !== latest.settings.shopId) {
+          return { ok: false, error: 'Shop ID is immutable and cannot be modified.' };
+        }
+        if (patch.shopName !== undefined && !patch.shopName.trim()) {
+          return { ok: false, error: 'Shop operating name cannot be blank.' };
+        }
+        if (patch.legalName !== undefined && !patch.legalName.trim()) {
+          return { ok: false, error: 'Legal entity name cannot be blank.' };
+        }
+        if (patch.currency !== undefined && patch.currency !== 'CAD') {
+          return { ok: false, error: 'Only CAD currency is supported.' };
+        }
+        if (patch.province !== undefined && !(patch.province in PROVINCIAL_TAX_PRESETS)) {
           return {
-            ok: false as const,
-            error: `Invalid tax province "${String(tc.province)}".`,
+            ok: false,
+            error: `Invalid Canadian province/territory "${String(patch.province)}".`,
           };
         }
-        const rates: [string, number][] = [
-          ['GST rate', tc.gstRate],
-          ['PST/RST rate', tc.pstRate],
-          ['HST rate', tc.hstRate],
-          ['QST rate', tc.qstRate],
-          ['Total tax rate', tc.totalRate],
-        ];
-        for (const [label, rate] of rates) {
-          if (
-            typeof rate !== 'number' ||
-            !Number.isFinite(rate) ||
-            Number.isNaN(rate) ||
-            rate < 0 ||
-            rate > MAX_TAX_RATE
-          ) {
+        if (
+          patch.postalCode !== undefined &&
+          !CANADIAN_POSTAL_REGEX.test(formatCanadianPostalCode(patch.postalCode))
+        ) {
+          return {
+            ok: false,
+            error: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
+          };
+        }
+        if (patch.taxConfig !== undefined) {
+          const tc = patch.taxConfig;
+          if (!tc || typeof tc !== 'object') {
+            return { ok: false, error: 'Invalid tax configuration.' };
+          }
+          if (!(tc.province in PROVINCIAL_TAX_PRESETS)) {
             return {
-              ok: false as const,
-              error: `${label} must be a finite rate between 0% and 30% (0.00 to 0.30).`,
+              ok: false,
+              error: `Invalid tax province "${String(tc.province)}".`,
             };
           }
+          const rates: [string, number][] = [
+            ['GST rate', tc.gstRate],
+            ['PST/RST rate', tc.pstRate],
+            ['HST rate', tc.hstRate],
+            ['QST rate', tc.qstRate],
+            ['Total tax rate', tc.totalRate],
+          ];
+          for (const [label, rate] of rates) {
+            if (
+              typeof rate !== 'number' ||
+              !Number.isFinite(rate) ||
+              Number.isNaN(rate) ||
+              rate < 0 ||
+              rate > MAX_TAX_RATE
+            ) {
+              return {
+                ok: false,
+                error: `${label} must be a finite rate between 0% and 30% (0.00 to 0.30).`,
+              };
+            }
+          }
         }
-      }
 
-      const nowIso = new Date().toISOString();
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        settings: {
-          ...prev.settings,
-          ...patch,
-          shopId: prev.settings.shopId,
-          shopName: patch.shopName !== undefined ? patch.shopName.trim() : prev.settings.shopName,
-          legalName: patch.legalName !== undefined ? patch.legalName.trim() : prev.settings.legalName,
-          postalCode:
-            patch.postalCode !== undefined
-              ? formatCanadianPostalCode(patch.postalCode)
-              : prev.settings.postalCode,
-        },
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'UPDATE_SETTINGS',
-            entityType: 'SETTINGS',
-            entityId: prev.settings.shopId,
-            summary: 'Updated Canadian shop configuration / tax / units settings',
+        const nowIso = new Date().toISOString();
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            settings: {
+              ...latest.settings,
+              ...patch,
+              shopId: latest.settings.shopId,
+              shopName: patch.shopName !== undefined ? patch.shopName.trim() : latest.settings.shopName,
+              legalName: patch.legalName !== undefined ? patch.legalName.trim() : latest.settings.legalName,
+              postalCode:
+                patch.postalCode !== undefined
+                  ? formatCanadianPostalCode(patch.postalCode)
+                  : latest.settings.postalCode,
+            },
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'UPDATE_SETTINGS',
+                entityType: 'SETTINGS',
+                entityId: latest.settings.shopId,
+                summary: 'Updated Canadian shop configuration / tax / units settings',
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+          result: {},
+        };
+      }),
+    [runMutation]
   );
 
   const addLocation = useCallback(
-    (loc: Omit<ShopLocation, 'id' | 'shopId'>) => {
-      const cur = stateRef.current;
-      if (!can('EDIT_SETTINGS')) {
-        return { ok: false as const, error: `Role "${activeUser.role}" cannot add shop locations.` };
-      }
-      const trimmedName = (loc.name ?? '').trim();
-      const normalizedCode = (loc.code ?? '').trim().toUpperCase();
-      if (!trimmedName || !normalizedCode) {
-        return { ok: false as const, error: 'Location name and code are required.' };
-      }
-      if (cur.locations.some((l) => l.code.trim().toUpperCase() === normalizedCode)) {
-        return {
-          ok: false as const,
-          error: `Location code "${normalizedCode}" already exists.`,
-        };
-      }
-      if (!(loc.province in PROVINCIAL_TAX_PRESETS)) {
-        return {
-          ok: false as const,
-          error: `Invalid Canadian province/territory "${String(loc.province)}".`,
-        };
-      }
-      const formattedPostal = loc.postalCode ? formatCanadianPostalCode(loc.postalCode) : '';
-      if (loc.postalCode?.trim() && !CANADIAN_POSTAL_REGEX.test(formattedPostal)) {
-        return {
-          ok: false as const,
-          error: 'Please enter a valid Canadian postal code for the location (e.g., L4K 1B2).',
-        };
-      }
-      const hasPrimary = cur.locations.some((l) => l.isPrimary);
-      if (loc.isPrimary && hasPrimary) {
-        return {
-          ok: false as const,
-          error: 'A primary location already exists; only one location may be designated primary.',
-        };
-      }
-      if (!loc.isPrimary && !hasPrimary) {
-        return {
-          ok: false as const,
-          error: 'At least one shop location must be designated as primary.',
-        };
-      }
+    (loc: Omit<ShopLocation, 'id' | 'shopId'>) =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_SETTINGS')) {
+          return { ok: false, error: `Role "${user.role}" cannot add shop locations.` };
+        }
+        const trimmedName = (loc.name ?? '').trim();
+        const normalizedCode = (loc.code ?? '').trim().toUpperCase();
+        if (!trimmedName || !normalizedCode) {
+          return { ok: false, error: 'Location name and code are required.' };
+        }
+        if (latest.locations.some((l) => l.code.trim().toUpperCase() === normalizedCode)) {
+          return {
+            ok: false,
+            error: `Location code "${normalizedCode}" already exists.`,
+          };
+        }
+        if (!(loc.province in PROVINCIAL_TAX_PRESETS)) {
+          return {
+            ok: false,
+            error: `Invalid Canadian province/territory "${String(loc.province)}".`,
+          };
+        }
+        const formattedPostal = loc.postalCode ? formatCanadianPostalCode(loc.postalCode) : '';
+        if (loc.postalCode?.trim() && !CANADIAN_POSTAL_REGEX.test(formattedPostal)) {
+          return {
+            ok: false,
+            error: 'Please enter a valid Canadian postal code for the location (e.g., L4K 1B2).',
+          };
+        }
+        const hasPrimary = latest.locations.some((l) => l.isPrimary);
+        if (loc.isPrimary && hasPrimary) {
+          return {
+            ok: false,
+            error: 'A primary location already exists; only one location may be designated primary.',
+          };
+        }
+        if (!loc.isPrimary && !hasPrimary) {
+          return {
+            ok: false,
+            error: 'At least one shop location must be designated as primary.',
+          };
+        }
 
-      const nowIso = new Date().toISOString();
-      const newLoc: ShopLocation = {
-        ...loc,
-        id: makeUniqueId('loc'),
-        shopId: cur.settings.shopId,
-        name: trimmedName,
-        code: normalizedCode,
-        postalCode: formattedPostal,
-      };
-      const saveRes = commitState((prev) => ({
-        ...prev,
-        locations: [...prev.locations, newLoc],
-        auditLogs: [
-          {
-            id: makeUniqueId('aud'),
-            shopId: prev.settings.shopId,
-            timestamp: nowIso,
-            userId: activeUser.id,
-            userName: activeUser.name,
-            userRole: activeUser.role,
-            action: 'ADD_LOCATION',
-            entityType: 'SETTINGS',
-            entityId: newLoc.id,
-            summary: `Added shop location ${newLoc.code} (${newLoc.name})`,
+        const nowIso = new Date().toISOString();
+        const newLoc: ShopLocation = {
+          ...loc,
+          id: createUniqueId('loc'),
+          shopId: latest.settings.shopId,
+          name: trimmedName,
+          code: normalizedCode,
+          postalCode: formattedPostal,
+        };
+        return {
+          ok: true,
+          nextState: {
+            ...latest,
+            locations: [...latest.locations, newLoc],
+            auditLogs: [
+              {
+                id: createUniqueId('aud'),
+                shopId: latest.settings.shopId,
+                timestamp: nowIso,
+                userId: user.id,
+                userName: user.name,
+                userRole: user.role,
+                action: 'ADD_LOCATION',
+                entityType: 'SETTINGS',
+                entityId: newLoc.id,
+                summary: `Added shop location ${newLoc.code} (${newLoc.name})`,
+              },
+              ...latest.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
-      if (!saveRes.ok) {
-        return { ok: false as const, error: saveRes.error };
-      }
-      return { ok: true as const };
-    },
-    [activeUser, can, commitState]
+          result: {},
+        };
+      }),
+    [runMutation]
   );
 
-  const resetDemoData = useCallback(() => {
-    if (!can('EDIT_SETTINGS')) {
-      return {
-        ok: false as const,
-        error: `Role "${activeUser.role}" does not have EDIT_SETTINGS permission to reset demo data.`,
-      };
-    }
-    const fresh = createDemoState();
-    const saveRes = commitState(fresh);
-    if (!saveRes.ok) {
-      return { ok: false as const, error: saveRes.error };
-    }
-    return { ok: true as const };
-  }, [activeUser.role, can, commitState]);
+  const resetDemoData = useCallback(
+    () =>
+      runMutation((latest) => {
+        const user = getLatestActiveUser(latest);
+        if (!canPerformAction(user.role, 'EDIT_SETTINGS')) {
+          return {
+            ok: false,
+            error: `Role "${user.role}" does not have EDIT_SETTINGS permission to reset demo data.`,
+          };
+        }
+        return {
+          ok: true,
+          nextState: createDemoState(),
+          result: {},
+        };
+      }),
+    [runMutation]
+  );
 
   const retryStorageSave = useCallback(() => {
     if (crossTabConflictRef.current) {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, Eye, Upload, X } from 'lucide-react';
 import { useInventoryStore } from '../../context/InventoryStore';
 import { formatCad } from '../../data/canadianConfig';
@@ -19,12 +19,16 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
   const [previewOpen, setPreviewOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const resetModalState = () => {
     setCsvText('');
     setPreviewOpen(false);
     setError(null);
     setStatusMsg(null);
+    submittingRef.current = false;
+    setIsSubmitting(false);
   };
 
   useEffect(() => {
@@ -123,6 +127,7 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
   };
 
   const handleConfirmImport = () => {
+    if (submittingRef.current) return;
     setError(null);
     if (!previewOpen) {
       setError('Preview the parsed rows before confirming import.');
@@ -135,16 +140,29 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
       );
       return;
     }
-    const res = importProductsBatch(previewSummary.rowsToImport);
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      const res = importProductsBatch(previewSummary.rowsToImport);
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setCsvText('');
+      setPreviewOpen(false);
+      if (res.noOp || res.count === 0) {
+        setStatusMsg(
+          res.message ?? 'Duplicate import skipped (no-op): SKUs already exist in the ledger.'
+        );
+      } else {
+        setStatusMsg(
+          `Imported ${res.count} new SKU(s) into the inventory ledger with opening stock movements.`
+        );
+      }
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
-    setCsvText('');
-    setPreviewOpen(false);
-    setStatusMsg(
-      `Imported ${res.count} new SKU(s) into the inventory ledger with opening stock movements.`
-    );
   };
 
   return (
@@ -342,10 +360,12 @@ export const ImportCsvModal: React.FC<ImportCsvModalProps> = ({ open, onClose })
               <button
                 type="button"
                 onClick={handleConfirmImport}
-                disabled={previewSummary.rowsToImport.length === 0}
-                className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40"
+                disabled={previewSummary.rowsToImport.length === 0 || isSubmitting}
+                className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                Confirm Import ({previewSummary.rowsToImport.length} SKU(s))
+                {isSubmitting
+                  ? 'Importing...'
+                  : `Confirm Import (${previewSummary.rowsToImport.length} SKU(s))`}
               </button>
             )}
           </div>

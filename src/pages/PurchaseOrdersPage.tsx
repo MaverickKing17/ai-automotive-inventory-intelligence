@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ClipboardList, PackageCheck, Send, XCircle } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
 import { formatCad, formatDateCA } from '../data/canadianConfig';
+import { createUniqueId } from '../services/inventoryEngine';
 import { PurchaseOrder, PurchaseOrderStatus } from '../types/inventory';
 
 interface PurchaseOrdersPageProps {
@@ -24,6 +25,12 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
   const [receivingPo, setReceivingPo] = useState<PurchaseOrder | null>(null);
   const [receiveInputs, setReceiveInputs] = useState<Record<string, string>>({});
   const [receiveError, setReceiveError] = useState<string | null>(null);
+  const [receiveNotice, setReceiveNotice] = useState<string | null>(null);
+  const [receiveIdempotencyKey, setReceiveIdempotencyKey] = useState('');
+  const [isReceiving, setIsReceiving] = useState(false);
+  const receivingRef = useRef(false);
+  const [pendingPoId, setPendingPoId] = useState<string | null>(null);
+  const transitioningRef = useRef(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const filteredPos = useMemo(() => {
@@ -37,11 +44,19 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
   }, [state.purchaseOrders, state.activeLocationId, statusFilter]);
 
   const handleStatusChange = (poId: string, nextStatus: PurchaseOrderStatus) => {
-    const res = transitionPoStatus(poId, nextStatus);
-    if (!res.ok) {
-      setFeedback({ type: 'err', text: res.error });
-    } else {
-      setFeedback({ type: 'ok', text: `Purchase order updated to ${nextStatus}.` });
+    if (transitioningRef.current) return;
+    transitioningRef.current = true;
+    setPendingPoId(poId);
+    try {
+      const res = transitionPoStatus(poId, nextStatus);
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: res.error });
+      } else {
+        setFeedback({ type: 'ok', text: `Purchase order updated to ${nextStatus}.` });
+      }
+    } finally {
+      transitioningRef.current = false;
+      setPendingPoId(null);
     }
   };
 
@@ -54,29 +69,48 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
     }
     setReceiveInputs(initial);
     setReceiveError(null);
+    setReceiveNotice(null);
+    setReceiveIdempotencyKey(createUniqueId('rcv-idem'));
+    receivingRef.current = false;
+    setIsReceiving(false);
     setReceivingPo(po);
   };
 
   const submitReceiving = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!receivingPo) return;
+    if (!receivingPo || receivingRef.current) return;
+    receivingRef.current = true;
+    setIsReceiving(true);
     setReceiveError(null);
-    const numericMap: Record<string, number> = {};
-    for (const line of receivingPo.lines) {
-      const raw = (receiveInputs[line.id] ?? '').trim();
-      numericMap[line.id] = raw === '' ? NaN : Number(raw);
+    setReceiveNotice(null);
+    try {
+      const numericMap: Record<string, number> = {};
+      for (const line of receivingPo.lines) {
+        const raw = (receiveInputs[line.id] ?? '').trim();
+        numericMap[line.id] = raw === '' ? NaN : Number(raw);
+      }
+      const res = receivePoQuantities(receivingPo.id, numericMap, receiveIdempotencyKey);
+      if (!res.ok) {
+        setReceiveError(res.error);
+        setFeedback({ type: 'err', text: res.error });
+        return;
+      }
+      if (res.noOp) {
+        const msg =
+          res.message ?? 'Duplicate receipt ignored (no-op): shipment quantities were already posted.';
+        setReceiveNotice(msg);
+        setFeedback({ type: 'ok', text: msg });
+        return;
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Received stock against ${receivingPo.poNumber} and posted PURCHASE_RECEIVED ledger entries.`,
+      });
+      setReceivingPo(null);
+    } finally {
+      receivingRef.current = false;
+      setIsReceiving(false);
     }
-    const res = receivePoQuantities(receivingPo.id, numericMap);
-    if (!res.ok) {
-      setReceiveError(res.error);
-      setFeedback({ type: 'err', text: res.error });
-      return;
-    }
-    setFeedback({
-      type: 'ok',
-      text: `Received stock against ${receivingPo.poNumber} and posted PURCHASE_RECEIVED ledger entries.`,
-    });
-    setReceivingPo(null);
   };
 
   const statusTextColor = (s: PurchaseOrderStatus) => {
@@ -213,7 +247,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => handleStatusChange(po.id, 'Approved')}
-                          disabled={!can('APPROVE_PO')}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
@@ -222,7 +256,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => handleStatusChange(po.id, 'Cancelled')}
-                          disabled={!can('APPROVE_PO')}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <XCircle className="w-3.5 h-3.5" />
@@ -235,7 +269,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => handleStatusChange(po.id, 'Ordered')}
-                          disabled={!can('APPROVE_PO')}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <Send className="w-3.5 h-3.5" />
@@ -244,7 +278,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => handleStatusChange(po.id, 'Cancelled')}
-                          disabled={!can('APPROVE_PO')}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <XCircle className="w-3.5 h-3.5" />
@@ -257,7 +291,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => openReceiveModal(po)}
-                          disabled={!can('RECEIVE_PO')}
+                          disabled={!can('RECEIVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <PackageCheck className="w-3.5 h-3.5" />
@@ -266,7 +300,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                         <button
                           type="button"
                           onClick={() => handleStatusChange(po.id, 'Cancelled')}
-                          disabled={!can('APPROVE_PO')}
+                          disabled={!can('APPROVE_PO') || pendingPoId === po.id}
                           className="px-3 py-1.5 rounded-md text-xs font-medium border border-[#2D3648] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                         >
                           <XCircle className="w-3.5 h-3.5" />
@@ -374,6 +408,11 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                   {receiveError}
                 </div>
               )}
+              {receiveNotice && (
+                <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                  {receiveNotice}
+                </div>
+              )}
               <div className="divide-y divide-[#222936] border border-[#222936] rounded-md">
                 {receivingPo.lines.map((line) => {
                   const remaining = Math.max(
@@ -417,6 +456,7 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                   onClick={() => {
                     setReceivingPo(null);
                     setReceiveError(null);
+                    setReceiveNotice(null);
                   }}
                   className="px-4 py-2 rounded-md text-xs font-medium text-slate-300 border border-[#2D3648]"
                 >
@@ -424,9 +464,10 @@ export const PurchaseOrdersPage: React.FC<PurchaseOrdersPageProps> = ({ onCreate
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                  disabled={isReceiving}
+                  className="px-4 py-2 rounded-md text-xs font-semibold bg-emerald-500 text-slate-950 hover:bg-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  Confirm Receipt & Update Ledger
+                  {isReceiving ? 'Posting Receipt...' : 'Confirm Receipt & Update Ledger'}
                 </button>
               </div>
             </form>

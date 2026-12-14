@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -71,6 +71,8 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<Product | null>(null);
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [isArchiving, setIsArchiving] = useState(false);
+  const archivingRef = useRef(false);
 
   useEffect(() => {
     if (!presetFilter) return;
@@ -147,29 +149,46 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
   const handleArchiveClick = (p: Product) => {
     setArchiveError(null);
     if (p.status === 'Archived') {
-      const res = archiveProduct(p.id, 'Active');
-      if (!res.ok) {
-        setFeedback({ type: 'err', text: res.error });
-      } else {
-        setFeedback({ type: 'ok', text: `${p.sku} restored to Active.` });
+      if (archivingRef.current) return;
+      archivingRef.current = true;
+      setIsArchiving(true);
+      try {
+        const res = archiveProduct(p.id, 'Active');
+        if (!res.ok) {
+          setFeedback({ type: 'err', text: res.error });
+        } else {
+          setFeedback({ type: 'ok', text: `${p.sku} restored to Active.` });
+        }
+      } finally {
+        archivingRef.current = false;
+        setIsArchiving(false);
       }
       return;
     }
+    archivingRef.current = false;
+    setIsArchiving(false);
     setArchiveTarget(p);
   };
 
   const confirmArchive = () => {
-    if (!archiveTarget) return;
-    const target = archiveTarget;
-    const res = archiveProduct(target.id, 'Archived');
-    if (!res.ok) {
-      setArchiveError(res.error);
-      setFeedback({ type: 'err', text: res.error });
-      return;
+    if (!archiveTarget || archivingRef.current) return;
+    archivingRef.current = true;
+    setIsArchiving(true);
+    try {
+      const target = archiveTarget;
+      const res = archiveProduct(target.id, 'Archived');
+      if (!res.ok) {
+        setArchiveError(res.error);
+        setFeedback({ type: 'err', text: res.error });
+        return;
+      }
+      setArchiveError(null);
+      setArchiveTarget(null);
+      setFeedback({ type: 'ok', text: `${target.sku} archived.` });
+    } finally {
+      archivingRef.current = false;
+      setIsArchiving(false);
     }
-    setArchiveError(null);
-    setArchiveTarget(null);
-    setFeedback({ type: 'ok', text: `${target.sku} archived.` });
   };
 
   const statusTone = (status: StockHealthStatus) => {
@@ -713,9 +732,10 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                 <button
                   type="button"
                   onClick={confirmArchive}
-                  className="px-4 py-2 rounded-md text-xs font-semibold bg-amber-500 text-slate-950 hover:bg-amber-400"
+                  disabled={isArchiving}
+                  className="px-4 py-2 rounded-md text-xs font-semibold bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  Confirm Archive
+                  {isArchiving ? 'Archiving...' : 'Confirm Archive'}
                 </button>
               </div>
             </div>

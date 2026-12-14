@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, RotateCcw, Shield, UserCheck } from 'lucide-react';
 import { useInventoryStore } from '../context/InventoryStore';
 import {
@@ -41,6 +41,12 @@ export const SettingsPage: React.FC = () => {
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [isSavingShop, setIsSavingShop] = useState(false);
+  const [isAddingLocation, setIsAddingLocation] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+  const savingShopRef = useRef(false);
+  const addingLocRef = useRef(false);
+  const resettingRef = useRef(false);
 
   useEffect(() => {
     setShopForm({
@@ -68,46 +74,62 @@ export const SettingsPage: React.FC = () => {
 
   const handleSaveShop = (e: React.FormEvent) => {
     e.preventDefault();
-    const formattedPostal = formatCanadianPostalCode(shopForm.postalCode);
-    if (!CANADIAN_POSTAL_REGEX.test(formattedPostal)) {
-      setFeedback({
-        type: 'err',
-        text: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
-      });
-      return;
-    }
+    if (savingShopRef.current) return;
+    savingShopRef.current = true;
+    setIsSavingShop(true);
+    try {
+      const formattedPostal = formatCanadianPostalCode(shopForm.postalCode);
+      if (!CANADIAN_POSTAL_REGEX.test(formattedPostal)) {
+        setFeedback({
+          type: 'err',
+          text: 'Please enter a valid Canadian postal code (e.g., M3J 2K8).',
+        });
+        return;
+      }
 
-    const res = updateSettings({
-      ...shopForm,
-      postalCode: formattedPostal,
-    });
-    if (!res.ok) {
-      setFeedback({ type: 'err', text: res.error });
-      return;
+      const res = updateSettings({
+        ...shopForm,
+        postalCode: formattedPostal,
+      });
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: res.error });
+        return;
+      }
+      setFeedback({ type: 'ok', text: 'Canadian shop profile & provincial tax settings saved.' });
+    } finally {
+      savingShopRef.current = false;
+      setIsSavingShop(false);
     }
-    setFeedback({ type: 'ok', text: 'Canadian shop profile & provincial tax settings saved.' });
   };
 
   const handleAddLocation = (e: React.FormEvent) => {
     e.preventDefault();
-    const res = addLocation({
-      ...newLoc,
-      postalCode: formatCanadianPostalCode(newLoc.postalCode),
-      isPrimary: false,
-    });
-    if (!res.ok) {
-      setFeedback({ type: 'err', text: res.error });
-      return;
+    if (addingLocRef.current) return;
+    addingLocRef.current = true;
+    setIsAddingLocation(true);
+    try {
+      const res = addLocation({
+        ...newLoc,
+        postalCode: formatCanadianPostalCode(newLoc.postalCode),
+        isPrimary: false,
+      });
+      if (!res.ok) {
+        setFeedback({ type: 'err', text: res.error });
+        return;
+      }
+      setNewLoc({
+        name: '',
+        code: '',
+        address: '',
+        city: 'Toronto',
+        province: state.settings.province,
+        postalCode: '',
+      });
+      setFeedback({ type: 'ok', text: 'Added new shop bay/warehouse location.' });
+    } finally {
+      addingLocRef.current = false;
+      setIsAddingLocation(false);
     }
-    setNewLoc({
-      name: '',
-      code: '',
-      address: '',
-      city: 'Toronto',
-      province: state.settings.province,
-      postalCode: '',
-    });
-    setFeedback({ type: 'ok', text: 'Added new shop bay/warehouse location.' });
   };
 
   return (
@@ -358,10 +380,10 @@ export const SettingsPage: React.FC = () => {
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={!can('EDIT_SETTINGS')}
-            className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40"
+            disabled={!can('EDIT_SETTINGS') || isSavingShop}
+            className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            Save Shop Configuration
+            {isSavingShop ? 'Saving...' : 'Save Shop Configuration'}
           </button>
         </div>
       </form>
@@ -416,9 +438,10 @@ export const SettingsPage: React.FC = () => {
             />
             <button
               type="submit"
-              className="px-3 py-2 rounded-md bg-[#18202C] border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950 font-semibold"
+              disabled={isAddingLocation}
+              className="px-3 py-2 rounded-md bg-[#18202C] border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500 hover:text-slate-950 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              Add Location
+              {isAddingLocation ? 'Adding...' : 'Add Location'}
             </button>
           </form>
         )}
@@ -449,21 +472,30 @@ export const SettingsPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={isResetting}
                 onClick={() => {
-                  const res = resetDemoData();
-                  setResetConfirmOpen(false);
-                  if (!res.ok) {
-                    setFeedback({ type: 'err', text: res.error });
-                  } else {
-                    setFeedback({
-                      type: 'ok',
-                      text: 'Restored original North York GTA DEMO DATA dataset.',
-                    });
+                  if (resettingRef.current) return;
+                  resettingRef.current = true;
+                  setIsResetting(true);
+                  try {
+                    const res = resetDemoData();
+                    setResetConfirmOpen(false);
+                    if (!res.ok) {
+                      setFeedback({ type: 'err', text: res.error });
+                    } else {
+                      setFeedback({
+                        type: 'ok',
+                        text: 'Restored original North York GTA DEMO DATA dataset.',
+                      });
+                    }
+                  } finally {
+                    resettingRef.current = false;
+                    setIsResetting(false);
                   }
                 }}
-                className="px-4 py-2 rounded-md text-xs font-semibold bg-rose-500 text-slate-950 hover:bg-rose-400"
+                className="px-4 py-2 rounded-md text-xs font-semibold bg-rose-500 text-slate-950 hover:bg-rose-400 disabled:opacity-40 disabled:cursor-not-allowed"
               >
-                Delete and reset
+                {isResetting ? 'Resetting...' : 'Delete and reset'}
               </button>
             </div>
           </div>

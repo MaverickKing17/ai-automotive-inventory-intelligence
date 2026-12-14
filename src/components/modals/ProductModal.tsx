@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import {
   CreateProductInput,
@@ -50,6 +50,8 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
   const { state, addProduct, updateProduct } = useInventoryStore();
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<ProductNumericField, string>>>({});
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const [form, setForm] = useState<Omit<CreateProductInput, ProductNumericField>>({
     name: '',
@@ -79,9 +81,15 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
   });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+      return;
+    }
     setError(null);
     setFieldErrors({});
+    submittingRef.current = false;
+    setIsSubmitting(false);
     if (editingProduct) {
       setForm({
         name: editingProduct.name,
@@ -158,6 +166,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     setError(null);
     setFieldErrors({});
 
@@ -188,39 +197,46 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
       return;
     }
 
-    if (editingProduct) {
-      const {
-        sku: _omitSku,
-        locationId: _omitLocationId,
-        unitOfMeasure: formUnit,
-        ...editableMeta
-      } = form;
-      const {
-        quantityOnHand: _omitOnHand,
-        reservedQuantity: _omitReserved,
-        ...editableThresholdsAndCosts
-      } = parsedNumbers;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      if (editingProduct) {
+        const {
+          sku: _omitSku,
+          locationId: _omitLocationId,
+          unitOfMeasure: formUnit,
+          ...editableMeta
+        } = form;
+        const {
+          quantityOnHand: _omitOnHand,
+          reservedQuantity: _omitReserved,
+          ...editableThresholdsAndCosts
+        } = parsedNumbers;
 
-      const res = updateProduct(editingProduct.id, {
-        ...editableMeta,
-        ...editableThresholdsAndCosts,
-        ...(hasMovementHistory ? {} : { unitOfMeasure: formUnit }),
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
+        const res = updateProduct(editingProduct.id, {
+          ...editableMeta,
+          ...editableThresholdsAndCosts,
+          ...(hasMovementHistory ? {} : { unitOfMeasure: formUnit }),
+        });
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        onClose();
+      } else {
+        const res = addProduct({
+          ...form,
+          ...parsedNumbers,
+        });
+        if (!res.ok) {
+          setError(res.error);
+          return;
+        }
+        onClose();
       }
-      onClose();
-    } else {
-      const res = addProduct({
-        ...form,
-        ...parsedNumbers,
-      });
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      onClose();
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -580,9 +596,14 @@ export const ProductModal: React.FC<ProductModalProps> = ({ open, editingProduct
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400"
+              disabled={isSubmitting}
+              className="px-4 py-2 rounded-md text-xs font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              {editingProduct ? 'Save Changes' : 'Add Part to Ledger'}
+              {isSubmitting
+                ? 'Saving...'
+                : editingProduct
+                ? 'Save Changes'
+                : 'Add Part to Ledger'}
             </button>
           </div>
         </form>

@@ -88,6 +88,37 @@ export function validateAppState(rawInput: unknown): StateValidationResult {
     }
   }
 
+  if ('nextPoNumberByYear' in rawInput && rawInput.nextPoNumberByYear !== undefined) {
+    if (!isPlainObject(rawInput.nextPoNumberByYear)) {
+      return { valid: false, error: 'Invalid "nextPoNumberByYear" counter map.' };
+    }
+    for (const [yr, seq] of Object.entries(rawInput.nextPoNumberByYear)) {
+      if (
+        !/^\d{4}$/.test(yr) ||
+        typeof seq !== 'number' ||
+        !Number.isFinite(seq) ||
+        !Number.isInteger(seq) ||
+        seq < 1
+      ) {
+        return {
+          valid: false,
+          error: `Invalid PO sequence counter for year "${yr}": ${String(seq)}.`,
+        };
+      }
+    }
+  }
+
+  if ('processedIdempotencyKeys' in rawInput && rawInput.processedIdempotencyKeys !== undefined) {
+    if (!isPlainObject(rawInput.processedIdempotencyKeys)) {
+      return { valid: false, error: 'Invalid "processedIdempotencyKeys" map.' };
+    }
+    for (const [k, v] of Object.entries(rawInput.processedIdempotencyKeys)) {
+      if (!isNonEmptyString(k) || typeof v !== 'string') {
+        return { valid: false, error: 'Invalid entry in "processedIdempotencyKeys".' };
+      }
+    }
+  }
+
   // Settings
   const settings = rawInput.settings;
   if (!isPlainObject(settings)) {
