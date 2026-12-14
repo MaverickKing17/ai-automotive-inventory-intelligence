@@ -182,7 +182,7 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
             Replenishment Intelligence
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Order triggers evaluate effective available stock (available + on order) against reorder point. Order quantities use Physical Stock Target Basis: Target Stock − (On Hand + On Order + Draft/Approved POs), so receipts stay within Max Stock Level.
+            Order triggers evaluate effective available stock (available + reliable non-overdue on order) against reorder point. Order quantities use Physical Stock Target Basis: Target Stock − (On Hand + Reliable On Order + Draft/Approved POs), excluding overdue at-risk POs from primary netting while displaying both with and without at-risk quantities.
           </p>
         </div>
 
@@ -372,8 +372,13 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
                           {r.currentStock} on hand · {r.reservedQuantity} res
                         </div>
                       </td>
-                      <td className="py-3 px-2.5 text-right font-mono tabular-nums text-cyan-300">
-                        {r.quantityOnOrder}
+                      <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                        <div className="text-cyan-300">{r.reliableOnOrderQty}</div>
+                        {r.atRiskInboundQty > 0 && (
+                          <div className="text-[11px] text-amber-300">
+                            +{r.atRiskInboundQty} overdue at risk
+                          </div>
+                        )}
                       </td>
                       <td
                         className={`py-3 px-2.5 text-right font-mono tabular-nums ${
@@ -383,10 +388,20 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
                         {r.quantityDraftOrApproved}
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                        <div className="text-slate-200">ROP {r.reorderPoint}</div>
+                        <div className="text-slate-200">
+                          ROP {r.reorderPoint}
+                          {r.ropBelowLeadTimeDemand && (
+                            <span className="ml-1 text-amber-300 font-semibold">(&lt; LTD)</span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-400">
                           Safety {r.safetyStockLevel} · Target {r.maxStockLevel}
                         </div>
+                        {hasReliableAdu && r.leadTimeDemand !== null && (
+                          <div className="text-[11px] text-slate-500">
+                            LTD {r.leadTimeDemand.toFixed(1)} · Sug. ROP {r.suggestedReorderPoint}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                         {hasReliableAdu ? (
@@ -416,8 +431,13 @@ export const ReplenishmentPage: React.FC<ReplenishmentPageProps> = ({ onCreateDr
                           {r.leadTimeDays}d lead · {locationMap.get(r.locationId) ?? r.locationId}
                         </div>
                       </td>
-                      <td className="py-3 px-2.5 text-right font-mono tabular-nums font-semibold text-cyan-300">
-                        {r.recommendedOrderQty}
+                      <td className="py-3 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                        <div className="font-semibold text-cyan-300">{r.recommendedOrderQty}</div>
+                        {r.atRiskInboundQty > 0 && (
+                          <div className="text-[11px] text-amber-300 font-normal">
+                            {r.recommendedOrderQtyWithAtRisk} w/ at-risk
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100 whitespace-nowrap">
                         {formatCad(r.estimatedLineCostCad)}

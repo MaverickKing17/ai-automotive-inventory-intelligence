@@ -47,6 +47,7 @@ const STATUS_FILTERS: (StockHealthStatus | 'ALL')[] = [
   'ALL',
   'Out of Stock',
   'Low Stock',
+  'Low — covered by inbound',
   'Healthy',
   'Excess Stock',
   'Archived',
@@ -91,7 +92,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
     const q = search.trim().toLowerCase();
     return visibleProducts
       .filter((p) => {
-        const statuses = getProductStockStatuses(p);
+        const statuses = getProductStockStatuses(p, state.purchaseOrders);
         if (statusFilter === 'ALL' && statuses.includes('Archived')) return false;
         if (statusFilter !== 'ALL' && !statuses.includes(statusFilter)) return false;
         if (categoryFilter !== 'ALL' && p.category !== categoryFilter) return false;
@@ -114,7 +115,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
           cmp = a.quantityOnHand * a.purchaseCostCad - b.quantityOnHand * b.purchaseCostCad;
         return sortAsc ? cmp : -cmp;
       });
-  }, [visibleProducts, search, categoryFilter, statusFilter, sortKey, sortAsc]);
+  }, [visibleProducts, state.purchaseOrders, search, categoryFilter, statusFilter, sortKey, sortAsc]);
 
   const selectedProduct = useMemo(
     () => visibleProducts.find((p) => p.id === selectedProductId) ?? null,
@@ -197,6 +198,8 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
         return 'text-rose-400';
       case 'Low Stock':
         return 'text-amber-400';
+      case 'Low — covered by inbound':
+        return 'text-sky-400';
       case 'Excess Stock':
         return 'text-cyan-400';
       case 'Archived':
@@ -397,7 +400,7 @@ export const InventoryLedgerPage: React.FC<InventoryLedgerPageProps> = ({
                   filtered.map((p) => {
                     const available = getAvailableQuantity(p);
                     const onOrder = getOnOrderQty(p.id);
-                    const statuses = getProductStockStatuses(p);
+                    const statuses = getProductStockStatuses(p, state.purchaseOrders);
                     const isSelected = selectedProduct?.id === p.id;
                     return (
                       <tr

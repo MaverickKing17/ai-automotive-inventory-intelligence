@@ -239,7 +239,13 @@ export interface AuditLogEntry {
   summary: string;
 }
 
-export type StockHealthStatus = 'Out of Stock' | 'Low Stock' | 'Healthy' | 'Excess Stock' | 'Archived';
+export type StockHealthStatus =
+  | 'Out of Stock'
+  | 'Low Stock'
+  | 'Low — covered by inbound'
+  | 'Healthy'
+  | 'Excess Stock'
+  | 'Archived';
 
 export type ForecastConfidence = 'High' | 'Medium' | 'Preliminary' | 'Unavailable';
 
@@ -254,8 +260,15 @@ export interface ProductForecast {
   historySpanDays: number;
   consumptionEvents: number;
   totalConsumedInWindow: number;
+  maxEventShare: number;
   averageDailyUsage: number;
   averageMonthlyUsage: number;
+  leadTimeDays: number;
+  leadTimeDemand: number | null;
+  reorderPoint: number;
+  safetyStockLevel: number;
+  suggestedReorderPoint: number | null;
+  ropBelowLeadTimeDemand: boolean;
   estimatedDaysRemaining: number | null;
   inboundAdjustedDaysRemaining: number | null;
   coveredByInboundStock: boolean;
@@ -276,6 +289,7 @@ export interface ProductForecast {
   daysSinceLastConsumption: number | null;
   daysDormant: number | null;
   dormancyBasis: 'consumption' | 'receipt' | 'creation' | null;
+  dormancySinceDate: string | null;
 }
 
 export type IntelligenceInsightSeverity = 'critical' | 'warning' | 'info';
@@ -319,16 +333,22 @@ export interface ReplenishmentRecommendation {
   reservedQuantity: number;
   availableQuantity: number;
   quantityOnOrder: number;
+  reliableOnOrderQty: number;
+  atRiskInboundQty: number;
   quantityDraftOrApproved: number;
   effectivePosition: number;
   reorderPoint: number;
   safetyStockLevel: number;
   maxStockLevel: number;
   averageDailyUsage: number;
+  leadTimeDemand: number | null;
+  suggestedReorderPoint: number | null;
+  ropBelowLeadTimeDemand: boolean;
   forecastConfidence: ForecastConfidence;
   estimatedDaysRemaining: number | null;
   unitCostCad: number;
   recommendedOrderQty: number;
+  recommendedOrderQtyWithAtRisk: number;
   estimatedLineCostCad: number;
   urgency: 'Critical' | 'Recommended' | 'Watch';
   rationale: string;

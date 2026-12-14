@@ -62,11 +62,11 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
     sections: [
       {
         heading: 'Reorder Point vs. Safety Stock',
-        body: 'Your Reorder Point (ROP) should cover expected consumption during supplier delivery lead time plus a Safety Stock buffer for unexpected repair spikes. Replenishment triggers when your Effective Inventory Position (Available + On Order) reaches or falls below the Reorder Point.',
+        body: 'Your Reorder Point (ROP) should cover expected Lead-Time Demand (ADU × lead days) plus a Safety Stock buffer for unexpected repair spikes. Replenishment triggers when your Effective Inventory Position (Available + reliable non-overdue On Order) reaches or falls below the Reorder Point. Overdue inbound lines are tracked separately as at-risk.',
       },
       {
-        heading: 'Lead-Time & Target Max Settings',
-        body: 'Configure realistic supplier lead times in days for GTA and regional distributors. Target order quantities bring Effective Position back to your configured Max Stock Level without over-investing capital.',
+        heading: 'Physical Stock Target Basis & Lead Times',
+        body: 'Configure realistic supplier lead times in days for GTA and regional distributors. Target order quantities follow the Physical Stock Target Basis: Max Stock Level minus (On Hand + non-overdue On Order + Draft/Approved POs) so receiving recommended stock respects your shelf capacity (and Low + Excess reservation conflicts prompt resolving reservations first).',
       },
       {
         heading: 'Human-Reviewed Draft Purchase Orders',
@@ -94,7 +94,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
     sections: [
       {
         heading: 'Identifying 90-Day Dormant Stock',
-        body: 'Parts with zero outward movement over 90+ days lock up shop working capital and face packaging wear or vehicle-platform obsolescence. Use the Intelligence and Reports views to quantify tied-up CAD capital.',
+        body: 'Parts with zero repair consumption over 90+ days lock up shop working capital and face packaging wear or vehicle-platform obsolescence. Use the Intelligence and Reports views to quantify tied-up CAD capital.',
       },
       {
         heading: 'Corrective Actions',
@@ -126,7 +126,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
       },
       {
         heading: 'What happens when a SKU has limited historical consumption data?',
-        body: 'Forecasting never fabricates accuracy. When a part has fewer than 21 days of consumption history or zero recorded repair consumptions, the platform marks confidence as Preliminary or Unavailable with an explicit data-quality warning.',
+        body: 'Forecasting never fabricates accuracy. Confidence checks event counts, history span (High requires ≥ 45d span, ≥ 6 events, recency ≤ 21d, and no heavy single-event lumpiness; Medium requires ≥ 3 recent events within 30d), and pre-creation filtering. Preliminary or Unavailable forecasts fall back to static replenishment rules instead of ADU projections.',
       },
       {
         heading: 'Is the pre-loaded shop data live supplier data?',
@@ -158,7 +158,7 @@ const DOCUMENTS: Record<Exclude<FooterDocumentId, 'contact' | 'support' | 'demo_
       },
       {
         heading: 'AI Query Handling',
-        body: 'When an operator explicitly confirms and submits a query to the optional Natural-Language Inventory Assistant, the application sends question and inventorySnapshot to the server-side Gemini AI endpoint. inventorySnapshot contains top-level context (isDemoDataset, shopName, province, currency), summaryMetrics (totalInventoryValueCad, totalActiveSkus, totalUnitsOnHand, lowStockCount, outOfStockCount, slowMovingValueCad), and the products array covering every active SKU in the visible catalogue (sku, name, category, onHand, reserved, available, onOrder, minThreshold, reorderPoint, maxStockLevel, purchaseCostCad, valueCad, consumed90d, avgDailyUsage, estDaysRemaining, daysSinceLastMovement, daysSinceLastConsumption, daysDormant, forecastConfidence). Confirmation persists for the current browser session via sessionStorage. The local Deterministic Ledger Query mode never transmits data externally.',
+        body: 'When an operator explicitly confirms and submits a query to the optional Natural-Language Inventory Assistant, the application sends question and inventorySnapshot to the server-side Gemini AI endpoint. inventorySnapshot contains top-level context (isDemoDataset, shopName, province, currency), summaryMetrics (totalInventoryValueCad, totalActiveSkus, totalUnitsOnHand, lowStockCount, lowCoveredByInboundCount, outOfStockCount, slowMovingValueCad), and the products array covering every active SKU in the visible catalogue (sku, name, category, onHand, reserved, available, onOrder, minThreshold, reorderPoint, maxStockLevel, purchaseCostCad, valueCad, consumed90d, observationDays, avgDailyUsage, estDaysRemaining, daysSinceLastMovement, daysSinceLastConsumption, daysDormant, forecastConfidence). Confirmation persists for the current browser session via sessionStorage. The local Deterministic Ledger Query mode never transmits data externally.',
       },
     ],
   },

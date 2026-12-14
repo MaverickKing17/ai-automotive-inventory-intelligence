@@ -56,6 +56,51 @@ export function getAvailableQuantity(product: Product): number {
   return Math.max(0, product.quantityOnHand - product.reservedQuantity);
 }
 
+export function getInboundBreakdown(
+  productId: string,
+  purchaseOrders: PurchaseOrder[],
+  todayIso: string = new Date().toISOString().slice(0, 10)
+): {
+  totalOnOrder: number;
+  reliableOnOrder: number;
+  atRiskOverdueOnOrder: number;
+  earliestAtRiskEta: string | null;
+} {
+  let totalOnOrder = 0;
+  let reliableOnOrder = 0;
+  let atRiskOverdueOnOrder = 0;
+  let earliestAtRiskEta: string | null = null;
+
+  for (const po of purchaseOrders) {
+    if (po.status !== 'Ordered' && po.status !== 'Partially Received') continue;
+    const remainingQty = po.lines
+      .filter((l) => l.productId === productId)
+      .reduce((lSum, l) => lSum + Math.max(0, l.orderedQty - l.receivedQty), 0);
+    if (remainingQty <= 0) continue;
+
+    totalOnOrder += remainingQty;
+    const datePart = po.expectedDeliveryDate?.slice(0, 10);
+    const isValidDate = Boolean(datePart && !Number.isNaN(Date.parse(`${datePart}T00:00:00Z`)));
+    const isOverdueOrInvalid = !isValidDate || datePart < todayIso;
+
+    if (isOverdueOrInvalid) {
+      atRiskOverdueOnOrder += remainingQty;
+      if (isValidDate && (earliestAtRiskEta === null || datePart < earliestAtRiskEta)) {
+        earliestAtRiskEta = datePart;
+      }
+    } else {
+      reliableOnOrder += remainingQty;
+    }
+  }
+
+  return {
+    totalOnOrder,
+    reliableOnOrder,
+    atRiskOverdueOnOrder,
+    earliestAtRiskEta,
+  };
+}
+
 export function getQuantityOnOrder(productId: string, purchaseOrders: PurchaseOrder[]): number {
   return purchaseOrders
     .filter((po) => po.status === 'Ordered' || po.status === 'Partially Received')
@@ -81,15 +126,35 @@ export function getQuantityOnDraftOrApproved(
     }, 0);
 }
 
-export function getProductStockStatuses(product: Product): StockHealthStatus[] {
+export function getProductStockStatuses(
+  product: Product,
+  purchaseOrders: PurchaseOrder[] = []
+): StockHealthStatus[] {
   if (product.status === 'Archived') return ['Archived'];
   if (product.quantityOnHand <= 0) return ['Out of Stock'];
 
   const statuses: StockHealthStatus[] = [];
   const available = getAvailableQuantity(product);
-  if (available <= product.minStockThreshold || available <= product.reorderPoint) {
-    statuses.push('Low Stock');
+  const isLowAvailable =
+    available <= product.minStockThreshold || available <= product.reorderPoint;
+
+  if (isLowAvailable) {
+    const reliableOnOrder =
+      purchaseOrders.length > 0
+        ? getInboundBreakdown(product.id, purchaseOrders).reliableOnOrder
+        : 0;
+    const effectivePosition = available + reliableOnOrder;
+    if (
+      reliableOnOrder > 0 &&
+      effectivePosition > product.reorderPoint &&
+      effectivePosition > product.minStockThreshold
+    ) {
+      statuses.push('Low — covered by inbound');
+    } else {
+      statuses.push('Low Stock');
+    }
   }
+
   if (product.maxStockLevel > 0 && product.quantityOnHand > product.maxStockLevel) {
     statuses.push('Excess Stock');
   }
@@ -99,8 +164,11 @@ export function getProductStockStatuses(product: Product): StockHealthStatus[] {
   return statuses;
 }
 
-export function getProductStockStatus(product: Product): StockHealthStatus {
-  return getProductStockStatuses(product)[0];
+export function getProductStockStatus(
+  product: Product,
+  purchaseOrders: PurchaseOrder[] = []
+): StockHealthStatus {
+  return getProductStockStatuses(product, purchaseOrders)[0];
 }
 
 export function getMovementSign(type: StockMovementType): 1 | -1 | 0 {
@@ -147,14 +215,26 @@ export function computeForecasts(
   products: Product[],
   movements: StockMovement[],
   purchaseOrders: PurchaseOrder[],
-  windowDays = 90
+  windowDays = 90,
+  suppliers: Supplier[] = []
 ): ProductForecast[] {
   const now = Date.now();
   const cutoff = now - windowDays * MS_PER_DAY;
+  const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
 
   return products
     .filter((p) => p.status !== 'Archived')
     .map((product) => {
+      const supplier = supplierMap.get(product.supplierId);
+      const rawLead = supplier?.leadTimeDays;
+      const leadTimeDays =
+        typeof rawLead === 'number' && Number.isFinite(rawLead) && rawLead >= 0 && rawLead <= 365
+          ? rawLead
+          : 3;
+
+      const createdTime = new Date(product.createdAt).getTime();
+      const validCreatedTime = Number.isFinite(createdTime) ? createdTime : now;
+
       const productMovements = movements
         .filter((m) => {
           if (m.productId !== product.id) return false;
@@ -168,7 +248,12 @@ export function computeForecasts(
         ? Math.max(0, Math.floor((now - new Date(lastMovementDate).getTime()) / MS_PER_DAY))
         : null;
 
-      const allConsumptions = productMovements.filter((m) => m.type === 'REPAIR_CONSUMED');
+      // Exclude pre-creation consumption movements from demand and consumption dormancy history
+      const allConsumptions = productMovements.filter((m) => {
+        if (m.type !== 'REPAIR_CONSUMED') return false;
+        const t = new Date(m.occurredAt).getTime();
+        return t >= validCreatedTime && t <= now;
+      });
       const lastConsumptionDate = allConsumptions[0]?.occurredAt ?? null;
       const daysSinceLastConsumption = lastConsumptionDate
         ? Math.max(0, Math.floor((now - new Date(lastConsumptionDate).getTime()) / MS_PER_DAY))
@@ -177,9 +262,10 @@ export function computeForecasts(
       const allReceipts = productMovements.filter((m) => m.type === 'PURCHASE_RECEIVED');
       const latestReceiptDate = allReceipts[0]?.occurredAt ?? null;
 
+      const effectiveWindowStart = Math.max(cutoff, validCreatedTime);
       const consumptionEvents = allConsumptions.filter((m) => {
         const t = new Date(m.occurredAt).getTime();
-        return t >= cutoff && t <= now;
+        return t >= effectiveWindowStart && t <= now;
       });
 
       const totalConsumedInWindow = consumptionEvents.reduce(
@@ -187,25 +273,26 @@ export function computeForecasts(
         0
       );
 
-      const createdTime = new Date(product.createdAt).getTime();
-      const validCreatedTime = Number.isFinite(createdTime) ? createdTime : now;
-
       let daysDormant: number | null = null;
       let dormancyBasis: 'consumption' | 'receipt' | 'creation' | null = null;
+      let dormancySinceDate: string | null = null;
       if (product.quantityOnHand > 0) {
-        if (daysSinceLastConsumption !== null) {
+        if (daysSinceLastConsumption !== null && lastConsumptionDate) {
           daysDormant = daysSinceLastConsumption;
           dormancyBasis = 'consumption';
+          dormancySinceDate = lastConsumptionDate.slice(0, 10);
         } else if (latestReceiptDate) {
           const receiptTime = new Date(latestReceiptDate).getTime();
           if (Number.isFinite(receiptTime)) {
             daysDormant = Math.max(0, Math.floor((now - receiptTime) / MS_PER_DAY));
             dormancyBasis = 'receipt';
+            dormancySinceDate = latestReceiptDate.slice(0, 10);
           }
         }
         if (daysDormant === null) {
           daysDormant = Math.max(0, Math.floor((now - validCreatedTime) / MS_PER_DAY));
           dormancyBasis = 'creation';
+          dormancySinceDate = new Date(validCreatedTime).toISOString().slice(0, 10);
         }
       }
 
@@ -214,16 +301,9 @@ export function computeForecasts(
       const latestEventTime = latestEvent ? new Date(latestEvent.occurredAt).getTime() : null;
       const earliestEventTime = earliestEvent ? new Date(earliestEvent.occurredAt).getTime() : null;
 
-      const observationDays =
-        earliestEventTime !== null
-          ? Math.min(
-              windowDays,
-              Math.max(
-                7,
-                Math.round((now - Math.max(earliestEventTime, validCreatedTime)) / MS_PER_DAY)
-              )
-            )
-          : Math.min(windowDays, Math.max(7, Math.floor((now - validCreatedTime) / MS_PER_DAY)));
+      // Denominator includes all known zero-demand days since SKU creation inside the lookback window
+      const exactObservedDays = Math.max(0, (now - effectiveWindowStart) / MS_PER_DAY);
+      const observationDays = Math.min(windowDays, Math.max(1, Math.round(exactObservedDays)));
 
       const spanDaysExact =
         latestEventTime !== null && earliestEventTime !== null
@@ -233,6 +313,13 @@ export function computeForecasts(
       const daysSinceMostRecent =
         latestEventTime !== null ? (now - latestEventTime) / MS_PER_DAY : null;
 
+      const maxSingleEventQty = consumptionEvents.reduce(
+        (max, m) => Math.max(max, Math.abs(m.quantityDelta)),
+        0
+      );
+      const maxEventShare =
+        totalConsumedInWindow > 0 ? maxSingleEventQty / totalConsumedInWindow : 0;
+
       const averageDailyUsage =
         totalConsumedInWindow > 0 ? totalConsumedInWindow / observationDays : 0;
       const averageMonthlyUsage = averageDailyUsage * 30.4;
@@ -241,26 +328,45 @@ export function computeForecasts(
       const quantityOnOrder = getQuantityOnOrder(product.id, purchaseOrders);
 
       let confidence: ForecastConfidence = 'Unavailable';
-      if (consumptionEvents.length === 0) {
+      if (consumptionEvents.length === 0 || totalConsumedInWindow <= 0) {
         confidence = 'Unavailable';
-      } else if (
-        consumptionEvents.length >= 6 &&
-        daysSinceMostRecent !== null &&
-        daysSinceMostRecent <= 21 &&
-        spanDaysExact >= 45
-      ) {
-        confidence = 'High';
-      } else if (
-        consumptionEvents.length >= 3 &&
-        daysSinceMostRecent !== null &&
-        daysSinceMostRecent <= 30
-      ) {
-        confidence = 'Medium';
       } else {
-        confidence = 'Preliminary';
+        let baseConfidence: ForecastConfidence = 'Preliminary';
+        if (
+          consumptionEvents.length >= 6 &&
+          daysSinceMostRecent !== null &&
+          daysSinceMostRecent <= 21 &&
+          spanDaysExact >= 45
+        ) {
+          baseConfidence = 'High';
+        } else if (
+          consumptionEvents.length >= 3 &&
+          daysSinceMostRecent !== null &&
+          daysSinceMostRecent <= 30
+        ) {
+          baseConfidence = 'Medium';
+        }
+
+        // Penalize lumpiness based on max single-event share
+        if (maxEventShare >= 0.65) {
+          confidence = 'Preliminary';
+        } else if (maxEventShare > 0.45 && baseConfidence === 'High') {
+          confidence = 'Medium';
+        } else {
+          confidence = baseConfidence;
+        }
       }
 
       const isReliable = confidence === 'High' || confidence === 'Medium';
+
+      const rawLeadTimeDemand = averageDailyUsage * leadTimeDays;
+      const leadTimeDemand = isReliable ? Math.round(rawLeadTimeDemand * 100) / 100 : null;
+      const suggestedReorderPoint = isReliable
+        ? isDiscreteUnit(product.unitOfMeasure)
+          ? Math.ceil(rawLeadTimeDemand + product.safetyStockLevel)
+          : Math.round((rawLeadTimeDemand + product.safetyStockLevel) * 10) / 10
+        : null;
+      const ropBelowLeadTimeDemand = isReliable && product.reorderPoint < rawLeadTimeDemand;
 
       const todayIso = new Date(now).toISOString().slice(0, 10);
       const toDayIdx = (isoDate: string) =>
@@ -293,21 +399,11 @@ export function computeForecasts(
           const offsetDays = etaIdx - todayIdx;
 
           if (offsetDays < 0) {
-            if (po.status === 'Partially Received') {
-              // Overdue ETA on Partially Received PO lands today (day 0)
-              const prev = arrivalByDay.get(0);
-              arrivalByDay.set(0, {
-                dayOffset: 0,
-                etaDate: todayIso,
-                qty: (prev?.qty ?? 0) + remainingQty,
-              });
-            } else {
-              // Overdue ETA on Ordered PO is at-risk and excluded from covering arrivals
-              overdueInboundAtRisk = true;
-              overdueInboundQty += remainingQty;
-              if (overdueInboundEtaDate === null || datePart < overdueInboundEtaDate) {
-                overdueInboundEtaDate = datePart;
-              }
+            // Both Ordered and Partially Received overdue remainders are at-risk (not assumed to arrive today)
+            overdueInboundAtRisk = true;
+            overdueInboundQty += remainingQty;
+            if (overdueInboundEtaDate === null || datePart < overdueInboundEtaDate) {
+              overdueInboundEtaDate = datePart;
             }
           } else {
             const prev = arrivalByDay.get(offsetDays);
@@ -357,7 +453,8 @@ export function computeForecasts(
           }
         } else {
           const lastArrivalDay = arrivals[arrivals.length - 1].dayOffset;
-          const horizonDay = lastArrivalDay + 7;
+          const reviewPeriodDays = 30;
+          const horizonDay = Math.max(lastArrivalDay, leadTimeDays + reviewPeriodDays);
           let stock = availableQuantity;
           let firstZeroDayExact: number | null = null;
           let resolvingArrival: { dayOffset: number; etaDate: string; qty: number } | null = null;
@@ -373,11 +470,14 @@ export function computeForecasts(
               break;
             }
             if (day === horizonDay) {
-              // Survived up to last arrival + 7 days with positive remaining stock
+              // Survived up to max(last arrival, lead + 30d review) with positive stock remaining
               break;
             }
             const nextDayHasArrival = arrivalByDay.has(day + 1);
-            if (stock - averageDailyUsage < 0 || (stock - averageDailyUsage === 0 && !nextDayHasArrival)) {
+            if (
+              stock - averageDailyUsage < 0 ||
+              (stock - averageDailyUsage === 0 && !nextDayHasArrival)
+            ) {
               const exactHit = day + stock / averageDailyUsage;
               firstZeroDayExact = Math.round(exactHit * 10) / 10;
               resolvingArrival = arrivals.find((a) => a.dayOffset > day) ?? null;
@@ -399,7 +499,7 @@ export function computeForecasts(
               nextResolvingArrivalQty = resolvingArrival.qty;
               projectedStockoutDate = hitDate;
             } else {
-              // Stock survives through the last arrival, then runs out within 7 days after it
+              // Stock runs out after the last arrival but inside the lead + 30d review horizon
               const totalRunout =
                 inboundAdjustedDaysRemaining !== null
                   ? fromDayIdx(todayIdx + Math.round(inboundAdjustedDaysRemaining))
@@ -410,10 +510,21 @@ export function computeForecasts(
         }
       }
 
-      const dataQualityWarning =
-        confidence === 'Unavailable' || confidence === 'Preliminary'
-          ? 'Insufficient historical data for a reliable forecast.'
-          : null;
+      let dataQualityWarning: string | null = null;
+      if (confidence === 'Unavailable') {
+        dataQualityWarning = 'Insufficient historical data for a reliable forecast.';
+      } else if (confidence === 'Preliminary') {
+        dataQualityWarning =
+          consumptionEvents.length >= 3 && maxEventShare >= 0.65
+            ? `Demand is heavily concentrated in one event (${Math.round(
+                maxEventShare * 100
+              )}% of volume) — downgraded to Preliminary until steady usage resumes.`
+            : 'Insufficient historical data for a reliable forecast.';
+      } else if (maxEventShare > 0.45) {
+        dataQualityWarning = `Moderate demand lumpiness detected (largest event accounts for ${Math.round(
+          maxEventShare * 100
+        )}% of window usage).`;
+      }
 
       const seasonalNote: string | null = null;
 
@@ -428,8 +539,15 @@ export function computeForecasts(
         historySpanDays,
         consumptionEvents: consumptionEvents.length,
         totalConsumedInWindow,
+        maxEventShare: Math.round(maxEventShare * 1000) / 1000,
         averageDailyUsage,
         averageMonthlyUsage,
+        leadTimeDays,
+        leadTimeDemand,
+        reorderPoint: product.reorderPoint,
+        safetyStockLevel: product.safetyStockLevel,
+        suggestedReorderPoint,
+        ropBelowLeadTimeDemand,
         estimatedDaysRemaining,
         inboundAdjustedDaysRemaining,
         coveredByInboundStock,
@@ -450,6 +568,7 @@ export function computeForecasts(
         daysSinceLastConsumption,
         daysDormant,
         dormancyBasis,
+        dormancySinceDate,
       };
     });
 }
@@ -458,15 +577,16 @@ export function computeForecasts(
  * Compute deterministic replenishment recommendations.
  *
  * Order Quantity Basis (Physical Stock Target Basis):
- *   recommendedOrderQty = targetStock − (quantityOnHand + quantityOnOrder + quantityDraftOrApproved)
+ *   recommendedOrderQty = targetStock − (quantityOnHand + reliableOnOrder + quantityDraftOrApproved)
  *
- * - Trigger checks effective available position (availableQuantity + quantityOnOrder <= reorderPoint),
+ * - Overdue POs (Ordered or Partially Received with ETA < today) are treated as at-risk and
+ *   excluded from primary netting so missed deliveries never hide urgent reorders.
+ * - Also computes recommendedOrderQtyWithAtRisk (assuming overdue at-risk units arrive) for side-by-side comparison.
+ * - Trigger checks effective available position (availableQuantity + reliableOnOrder <= reorderPoint),
  *   or (only for High/Medium confidence forecasts) inbound runway < leadTimeDays + 7d.
  * - Preliminary / Unavailable forecasts NEVER use ADU-driven formulas or runway risk;
  *   they use static target-to-max (capped at STATIC_REPLENISHMENT_CAP when max is unset) and
  *   are labelled "static rule — insufficient demand history".
- * - Receiving recommendedOrderQty never pushes quantityOnHand > maxStockLevel when maxStockLevel > 0
- *   (covering both reserved = 0 and reserved > 0).
  */
 export function computeReplenishmentRecommendations(
   products: Product[],
@@ -474,7 +594,7 @@ export function computeReplenishmentRecommendations(
   suppliers: Supplier[],
   purchaseOrders: PurchaseOrder[]
 ): ReplenishmentRecommendation[] {
-  const forecasts = computeForecasts(products, movements, purchaseOrders, 90);
+  const forecasts = computeForecasts(products, movements, purchaseOrders, 90, suppliers);
   const forecastMap = new Map(forecasts.map((f) => [f.productId, f]));
   const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
 
@@ -490,9 +610,12 @@ export function computeReplenishmentRecommendations(
     const supplier = supplierMap.get(product.supplierId);
     const forecast = forecastMap.get(product.id);
     const availableQuantity = getAvailableQuantity(product);
-    const quantityOnOrder = getQuantityOnOrder(product.id, purchaseOrders);
+    const inbound = getInboundBreakdown(product.id, purchaseOrders);
+    const quantityOnOrder = inbound.totalOnOrder;
+    const reliableOnOrderQty = inbound.reliableOnOrder;
+    const atRiskInboundQty = inbound.atRiskOverdueOnOrder;
     const quantityDraftOrApproved = getQuantityOnDraftOrApproved(product.id, purchaseOrders);
-    const effectivePosition = availableQuantity + quantityOnOrder;
+    const effectivePosition = availableQuantity + reliableOnOrderQty;
     const rawLead = supplier?.leadTimeDays;
     const leadTimeDays =
       typeof rawLead === 'number' && Number.isFinite(rawLead) && rawLead >= 0 && rawLead <= 365
@@ -535,26 +658,25 @@ export function computeReplenishmentRecommendations(
           : aduTarget;
     }
 
-    const physicalCommitted =
-      product.quantityOnHand + quantityOnOrder + quantityDraftOrApproved;
-    const rawOrderQty = targetStock - physicalCommitted;
-    if (rawOrderQty <= 0) continue;
-
     const discrete = isDiscreteUnit(product.unitOfMeasure);
-    let recommendedOrderQty = discrete
-      ? Math.ceil(rawOrderQty)
-      : Math.round(rawOrderQty * 100) / 100;
+    const computeBoundedQty = (committed: number): number => {
+      const raw = targetStock - committed;
+      if (raw <= 0) return 0;
+      let q = discrete ? Math.ceil(raw) : Math.round(raw * 100) / 100;
+      if (product.maxStockLevel > 0 && committed + q > product.maxStockLevel) {
+        q = discrete ? Math.floor(raw) : Math.floor(raw * 100) / 100;
+      }
+      return Math.max(0, q);
+    };
 
-    if (
-      product.maxStockLevel > 0 &&
-      physicalCommitted + recommendedOrderQty > product.maxStockLevel
-    ) {
-      recommendedOrderQty = discrete
-        ? Math.floor(rawOrderQty)
-        : Math.floor(rawOrderQty * 100) / 100;
-    }
-
+    const physicalCommittedReliable =
+      product.quantityOnHand + reliableOnOrderQty + quantityDraftOrApproved;
+    const recommendedOrderQty = computeBoundedQty(physicalCommittedReliable);
     if (recommendedOrderQty <= 0) continue;
+
+    const physicalCommittedWithAtRisk =
+      product.quantityOnHand + quantityOnOrder + quantityDraftOrApproved;
+    const recommendedOrderQtyWithAtRisk = computeBoundedQty(physicalCommittedWithAtRisk);
 
     let urgency: ReplenishmentRecommendation['urgency'] = 'Recommended';
     if (product.quantityOnHand <= 0 || availableQuantity <= product.safetyStockLevel) {
@@ -566,7 +688,9 @@ export function computeReplenishmentRecommendations(
     const reasons: string[] = [];
     if (belowReorder) {
       reasons.push(
-        `Effective position (${effectivePosition} = ${availableQuantity} avail + ${quantityOnOrder} on order) is at or below reorder point (${product.reorderPoint})`
+        `Effective position (${effectivePosition} = ${availableQuantity} avail + ${reliableOnOrderQty} reliable on order${
+          atRiskInboundQty > 0 ? `; excludes ${atRiskInboundQty} overdue at-risk` : ''
+        }) is at or below reorder point (${product.reorderPoint})`
       );
     }
     if (inboundDaysRemaining !== null && runwayRisk) {
@@ -579,13 +703,26 @@ export function computeReplenishmentRecommendations(
         `static rule — insufficient demand history (${forecast?.confidence ?? 'Unavailable'} forecast)`
       );
     }
+    if (forecast?.ropBelowLeadTimeDemand && forecast.leadTimeDemand !== null) {
+      reasons.push(
+        `Warning: configured ROP (${product.reorderPoint}) < Lead-Time Demand (${forecast.leadTimeDemand.toFixed(
+          1
+        )}; suggested ROP ${forecast.suggestedReorderPoint})`
+      );
+    }
 
     const basisParts = [`${product.quantityOnHand} on hand`];
-    if (quantityOnOrder > 0) basisParts.push(`${quantityOnOrder} on order`);
+    if (reliableOnOrderQty > 0) basisParts.push(`${reliableOnOrderQty} reliable on order`);
     if (quantityDraftOrApproved > 0) {
       basisParts.push(`${quantityDraftOrApproved} on draft/approved POs`);
     }
-    const arithmetic = `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s) = target ${targetStock} − ${physicalCommitted} physical/committed (${basisParts.join(' + ')}).`;
+    const atRiskClause =
+      atRiskInboundQty > 0
+        ? ` (or ${recommendedOrderQtyWithAtRisk} if ${atRiskInboundQty} overdue at-risk unit(s) arrive)`
+        : '';
+    const arithmetic = `Order ${recommendedOrderQty} ${product.unitOfMeasure}(s)${atRiskClause} = target ${targetStock} − ${physicalCommittedReliable} physical/committed (${basisParts.join(
+      ' + '
+    )}).`;
 
     recs.push({
       productId: product.id,
@@ -600,16 +737,22 @@ export function computeReplenishmentRecommendations(
       reservedQuantity: product.reservedQuantity,
       availableQuantity,
       quantityOnOrder,
+      reliableOnOrderQty,
+      atRiskInboundQty,
       quantityDraftOrApproved,
       effectivePosition,
       reorderPoint: product.reorderPoint,
       safetyStockLevel: product.safetyStockLevel,
       maxStockLevel: targetStock,
       averageDailyUsage: adu,
+      leadTimeDemand: forecast?.leadTimeDemand ?? null,
+      suggestedReorderPoint: forecast?.suggestedReorderPoint ?? null,
+      ropBelowLeadTimeDemand: forecast?.ropBelowLeadTimeDemand ?? false,
       forecastConfidence: forecast?.confidence ?? 'Unavailable',
       estimatedDaysRemaining: inboundDaysRemaining,
       unitCostCad: product.purchaseCostCad,
       recommendedOrderQty,
+      recommendedOrderQtyWithAtRisk,
       estimatedLineCostCad: Math.round(recommendedOrderQty * product.purchaseCostCad * 100) / 100,
       urgency,
       rationale: `${reasons.join('; ')}. ${arithmetic}`,
@@ -674,16 +817,19 @@ export function computeIntelligenceInsights(
   purchaseOrders: PurchaseOrder[]
 ): IntelligenceInsight[] {
   const insights: IntelligenceInsight[] = [];
-  const forecasts = computeForecasts(products, movements, purchaseOrders, 90);
+  const forecasts = computeForecasts(products, movements, purchaseOrders, 90, suppliers);
   const forecastMap = new Map(forecasts.map((f) => [f.productId, f]));
   const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
   const now = Date.now();
 
   for (const product of products) {
     if (product.status === 'Archived') continue;
+    const statuses = getProductStockStatuses(product, purchaseOrders);
     const available = getAvailableQuantity(product);
-    const onOrder = getQuantityOnOrder(product.id, purchaseOrders);
-    const effectivePosition = available + onOrder;
+    const inbound = getInboundBreakdown(product.id, purchaseOrders);
+    const onOrder = inbound.totalOnOrder;
+    const reliableOnOrder = inbound.reliableOnOrder;
+    const effectivePosition = available + reliableOnOrder;
     const forecast = forecastMap.get(product.id);
     const supplier = supplierMap.get(product.supplierId);
     const prodMovements = movements
@@ -694,6 +840,7 @@ export function computeIntelligenceInsights(
       })
       .sort((a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime());
 
+    const obsDays = forecast?.observationDays ?? 90;
     const isReliableForecast =
       forecast?.confidence === 'High' || forecast?.confidence === 'Medium';
     const isPreliminaryForecast = forecast?.confidence === 'Preliminary';
@@ -701,13 +848,13 @@ export function computeIntelligenceInsights(
     const coverDays =
       isReliableForecast && adu > 0 ? Math.round((available / adu) * 10) / 10 : null;
     const coverLabel = isPreliminaryForecast
-      ? `unreliable (insufficient history: ${forecast?.consumptionEvents ?? 0} event(s) in ${forecast?.observationDays ?? 0}d)`
+      ? `unreliable (insufficient history: ${forecast?.consumptionEvents ?? 0} event(s) in ${obsDays}d)`
       : coverDays !== null
-      ? `${coverDays} days of cover (${available} avail ÷ ${adu.toFixed(2)}/day)`
-      : 'no recorded consumption (90d ADU: 0/day)';
+      ? `${coverDays} days of cover (${available} avail ÷ ${formatAduDisplay(adu)}/day over ${obsDays}d)`
+      : `no recorded consumption (${obsDays}d ADU: 0/day)`;
 
     // 1. Out of Stock
-    if (product.quantityOnHand <= 0) {
+    if (statuses.includes('Out of Stock')) {
       const lostRevPerUnit = Math.max(0, product.sellingPriceCad - product.purchaseCostCad);
       const monthlyRate = isReliableForecast ? forecast?.averageMonthlyUsage ?? 0 : 0;
       insights.push({
@@ -721,7 +868,7 @@ export function computeIntelligenceInsights(
         whatDetected: `Physical quantity on hand has reached 0 ${product.unitOfMeasure}(s) (Reorder Point: ${product.reorderPoint}).`,
         whyItMatters:
           'Active repair jobs requiring this part face bay delays until replenishment arrives from the supplier.',
-        supportingData: `On Hand: 0 · Reserved: ${product.reservedQuantity} · On Order: ${onOrder} · 90d Usage: ${
+        supportingData: `On Hand: 0 · Reserved: ${product.reservedQuantity} · On Order: ${onOrder} (${reliableOnOrder} on-time) · ${obsDays}d Usage: ${
           forecast?.totalConsumedInWindow ?? 0
         } unit(s) · Rule: On hand (0) ≤ 0 threshold.`,
         financialImpact:
@@ -743,39 +890,45 @@ export function computeIntelligenceInsights(
       continue;
     }
 
-    const isLowAvailable = available <= product.reorderPoint;
-    const isExcessOnHand = product.maxStockLevel > 0 && product.quantityOnHand > product.maxStockLevel;
+    const isLowUncovered = statuses.includes('Low Stock');
+    const isLowCoveredByInbound = statuses.includes('Low — covered by inbound');
+    const isLowAny = isLowUncovered || isLowCoveredByInbound;
+    const isExcessOnHand = statuses.includes('Excess Stock');
 
     // 2. Simultaneous Low-Available + Excess-On-Hand (Reservation Effect — one coherent signal)
-    if (isLowAvailable && isExcessOnHand) {
+    if (isLowAny && isExcessOnHand) {
       const excessUnits = product.quantityOnHand - product.maxStockLevel;
       const excessValue = excessUnits * product.purchaseCostCad;
-      const coveredByInbound = effectivePosition > product.reorderPoint;
       insights.push({
         id: `ins-res-conflict-${product.id}`,
         category: 'Low Stock',
-        severity: coveredByInbound ? 'info' : 'warning',
+        severity: isLowCoveredByInbound ? 'info' : 'warning',
         productId: product.id,
         sku: product.sku,
         productName: product.name,
-        headline: `${product.sku} shows both excess on hand (${product.quantityOnHand}) and low available (${available}) due to reservations`,
+        headline: `${product.sku} shows both excess on hand (${product.quantityOnHand}) and ${
+          isLowCoveredByInbound ? 'Low — covered by inbound' : 'low available'
+        } (${available}) due to reservations`,
         whatDetected: `Physical stock (${product.quantityOnHand}) exceeds max target (${product.maxStockLevel}) by ${excessUnits} unit(s), while ${product.reservedQuantity} reserved unit(s) reduce available stock to ${available} (at or below ROP ${product.reorderPoint}). Both excess-on-hand and low-available conditions apply because inventory is held against reservations${
-          coveredByInbound ? `, and ${onOrder} unit(s) on order bring effective position to ${effectivePosition}` : ''
+          isLowCoveredByInbound
+            ? `, and ${reliableOnOrder} reliable unit(s) on order bring effective position to ${effectivePosition} (Low — covered by inbound)`
+            : ''
         }.`,
         whyItMatters:
           'Ordering new stock into an already over-max bin before auditing reservations will compound overstock once reserved jobs close or release parts.',
-        supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Effective: ${effectivePosition} · ROP: ${product.reorderPoint} · Max: ${product.maxStockLevel} · Cover: ${coverLabel} · Rule: On hand (${product.quantityOnHand}) > max (${product.maxStockLevel}) AND available (${available}) ≤ ROP (${product.reorderPoint}).`,
+        supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} (${reliableOnOrder} non-overdue) · Effective: ${effectivePosition} · ROP: ${product.reorderPoint} · Max: ${product.maxStockLevel} · Cover: ${coverLabel} · Rule: On hand (${product.quantityOnHand}) > max (${product.maxStockLevel}) AND available (${available}) ≤ ROP (${product.reorderPoint}).`,
         financialImpact: `$${excessValue.toFixed(2)} CAD on-hand capital above max target (${excessUnits} × $${product.purchaseCostCad.toFixed(
           2
         )} CAD); ${product.reservedQuantity} unit(s) held in reservations.`,
         recommendedAction: `Resolve reservations first: audit the ${product.reservedQuantity} reserved unit(s) against open repair orders and release stale allocations before placing any reorder${
           onOrder > 0 ? ` (${onOrder} unit(s) already on order)` : ''
         }.`,
-        metricValue: `${available} avail / ${product.quantityOnHand} on hand`,
+        metricValue: isLowCoveredByInbound
+          ? 'Low — covered by inbound'
+          : `${available} avail / ${product.quantityOnHand} on hand`,
       });
-    } else if (isLowAvailable) {
-      // 2b. Low Stock only (or informational inbound-covered note)
-      if (effectivePosition > product.reorderPoint) {
+    } else if (isLowAny) {
+      if (isLowCoveredByInbound) {
         insights.push({
           id: `ins-low-${product.id}`,
           category: 'Low Stock',
@@ -783,17 +936,17 @@ export function computeIntelligenceInsights(
           productId: product.id,
           sku: product.sku,
           productName: product.name,
-          headline: `${product.sku} — Low available, covered by inbound stock`,
-          whatDetected: `Low available, covered by inbound stock (${available} available ≤ ${product.reorderPoint} ROP; ${onOrder} on order brings effective position to ${effectivePosition}).`,
-          whyItMatters: `Shelf available stock is below the reorder point (${product.reorderPoint}), but inbound supplier orders cover the gap.`,
-          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Effective: ${effectivePosition} · ROP: ${product.reorderPoint} · Rule: Available (${available}) ≤ ROP (${product.reorderPoint}) and effective position (${effectivePosition}) > ROP.`,
-          financialImpact: `${onOrder} unit(s) already on order; $0.00 CAD additional replenishment required.`,
-          recommendedAction: `Monitor ${onOrder} inbound unit(s) on open PO; no additional purchase order needed.`,
-          metricValue: 'Inbound covered',
+          headline: `${product.sku} — Low — covered by inbound`,
+          whatDetected: `Low — covered by inbound (${available} available ≤ ${product.reorderPoint} ROP; ${reliableOnOrder} non-overdue unit(s) on order bring effective position to ${effectivePosition}).`,
+          whyItMatters: `Shelf available stock is below the reorder point (${product.reorderPoint}), but scheduled non-overdue supplier orders cover the gap.`,
+          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · Reliable On Order: ${reliableOnOrder} · Effective: ${effectivePosition} · ROP: ${product.reorderPoint} · Rule: Available (${available}) ≤ ROP (${product.reorderPoint}) and effective position (${effectivePosition}) > ROP.`,
+          financialImpact: `${reliableOnOrder} unit(s) already on order; $0.00 CAD additional replenishment required.`,
+          recommendedAction: `Monitor ${reliableOnOrder} inbound unit(s) on open PO; no additional purchase order needed.`,
+          metricValue: 'Low — covered by inbound',
         });
       } else {
         const draftOrApproved = getQuantityOnDraftOrApproved(product.id, purchaseOrders);
-        const physicalCommitted = product.quantityOnHand + onOrder + draftOrApproved;
+        const physicalCommitted = product.quantityOnHand + reliableOnOrder + draftOrApproved;
         const targetLevel = product.maxStockLevel || product.reorderPoint * 2;
         const targetOrder = Math.max(0, targetLevel - physicalCommitted);
         const estOrderCost = targetOrder * product.purchaseCostCad;
@@ -805,17 +958,21 @@ export function computeIntelligenceInsights(
           sku: product.sku,
           productName: product.name,
           headline: `${product.sku} is below reorder threshold (${available} available)`,
-          whatDetected: `Effective position (${effectivePosition} = ${available} avail + ${onOrder} on order) is at or below the reorder point (${product.reorderPoint}).`,
+          whatDetected: `Effective position (${effectivePosition} = ${available} avail + ${reliableOnOrder} reliable on order${
+            inbound.atRiskOverdueOnOrder > 0
+              ? `; excludes ${inbound.atRiskOverdueOnOrder} overdue at-risk`
+              : ''
+          }) is at or below the reorder point (${product.reorderPoint}).`,
           whyItMatters:
             forecast?.inboundAdjustedDaysRemaining !== null &&
             forecast?.inboundAdjustedDaysRemaining !== undefined
-              ? `At recorded usage of ${formatAduDisplay(forecast.averageDailyUsage)}/day, inbound-adjusted stock covers ~${forecast.inboundAdjustedDaysRemaining} day(s) vs. ${
+              ? `At recorded usage of ${formatAduDisplay(forecast.averageDailyUsage)}/day (${forecast.totalConsumedInWindow} ÷ ${obsDays}d), inbound-adjusted stock covers ~${forecast.inboundAdjustedDaysRemaining} day(s) vs. ${
                   supplier?.leadTimeDays ?? 3
                 }-day supplier lead time.`
               : `Stock buffer has fallen below configured reorder point (${product.reorderPoint}); lead time is ${
                   supplier?.leadTimeDays ?? 3
                 } day(s).`,
-          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · ROP: ${product.reorderPoint} · Min: ${product.minStockThreshold} · Rule: Effective position (${effectivePosition}) ≤ ROP (${product.reorderPoint}); Critical if available ≤ Min (${product.minStockThreshold}).`,
+          supportingData: `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} (${reliableOnOrder} non-overdue) · ROP: ${product.reorderPoint} · Min: ${product.minStockThreshold} · Rule: Effective position (${effectivePosition}) ≤ ROP (${product.reorderPoint}); Critical if available ≤ Min (${product.minStockThreshold}).`,
           financialImpact:
             targetOrder > 0
               ? `Estimated replenishment to target max (${targetLevel}): $${estOrderCost.toFixed(
@@ -823,7 +980,9 @@ export function computeIntelligenceInsights(
                 )} CAD pre-tax (${targetOrder} × $${product.purchaseCostCad.toFixed(2)}).`
               : `Physical & committed stock (${physicalCommitted}) already meets target max (${targetLevel}); $0.00 CAD additional replenishment needed.`,
           recommendedAction:
-            onOrder > 0
+            inbound.atRiskOverdueOnOrder > 0
+              ? `${inbound.atRiskOverdueOnOrder} unit(s) on overdue PO(s) at risk — verify delivery status or draft replacement via Replenishment.`
+              : onOrder > 0
               ? `${onOrder} unit(s) already on order; review remaining gap via Replenishment.`
               : `Review and draft a purchase order via Replenishment.`,
           metricValue: `${available} / ${product.reorderPoint} ROP`,
@@ -849,15 +1008,15 @@ export function computeIntelligenceInsights(
       const whyItMatters = isPreliminaryForecast
         ? 'Elevated stock above max ties up shop working capital; limited consumption history prevents a reliable days-of-cover estimate.'
         : isTurningFast
-        ? `Although physical stock exceeds the static max target (${product.maxStockLevel}), active consumption (${adu.toFixed(
-            2
-          )}/day) clears current inventory in under 45 days.`
+        ? `Although physical stock exceeds the static max target (${product.maxStockLevel}), active consumption (${formatAduDisplay(
+            adu
+          )}/day over ${obsDays}d) clears current inventory in under 45 days.`
         : 'Elevated stock above max target ties up shop working capital in parts shelving and increases handling or shelf-wear exposure.';
       const recommendedAction = isPreliminaryForecast
         ? 'Cover estimate is unreliable due to insufficient consumption history; hold discretionary reorders and review demand once history stabilizes.'
         : shouldPauseReorders
         ? coverDays === null
-          ? 'Pause reorders; no recorded consumption in the 90-day window—review supplier return eligibility or inter-bay transfer.'
+          ? `Pause reorders; no recorded consumption in the ${obsDays}-day window—review supplier return eligibility or inter-bay transfer.`
           : `Pause reorders; stock cover (~${coverDays} days) exceeds 90 days—review supplier return eligibility or inter-bay transfer.`
         : isTurningFast
         ? `Above max target but turning over (~${coverDays}d cover < 45d threshold): informational only—consider raising max target if demand persists.`
@@ -879,14 +1038,16 @@ export function computeIntelligenceInsights(
         whatDetected,
         whyItMatters,
         supportingData: isPreliminaryForecast
-          ? `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Max Target: ${product.maxStockLevel} · 90d Consumed: ${
+          ? `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Max Target: ${product.maxStockLevel} · ${obsDays}d Consumed: ${
               forecast?.totalConsumedInWindow ?? 0
             } (${forecast?.consumptionEvents ?? 0} event(s)) · Cover: ${coverLabel} · Rule: On hand (${
               product.quantityOnHand
             }) > Max (${product.maxStockLevel}); preliminary history renders days-of-cover unreliable.`
-          : `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Max Target: ${product.maxStockLevel} · 90d Consumed: ${
+          : `On Hand: ${product.quantityOnHand} · Reserved: ${product.reservedQuantity} · Available: ${available} · On Order: ${onOrder} · Max Target: ${product.maxStockLevel} · ${obsDays}d Consumed: ${
               forecast?.totalConsumedInWindow ?? 0
-            } · 90d ADU: ${adu.toFixed(2)}/d · Cover: ${coverLabel} · Rule: On hand (${
+            } · ${obsDays}d ADU: ${formatAduDisplay(adu)}/d (${
+              forecast?.totalConsumedInWindow ?? 0
+            } ÷ ${obsDays}d) · Cover: ${coverLabel} · Rule: On hand (${
               product.quantityOnHand
             }) > Max (${product.maxStockLevel}); pause reorders if cover > 90d or ADU = 0, informational if cover < 45d.`,
         financialImpact: `$${excessValue.toFixed(2)} CAD working capital held above max target (${excessUnits} × $${product.purchaseCostCad.toFixed(
@@ -901,12 +1062,13 @@ export function computeIntelligenceInsights(
     const daysDormant = forecast?.daysDormant ?? null;
     if (product.quantityOnHand > 0 && daysDormant !== null && daysDormant >= 90) {
       const tiedUp = product.quantityOnHand * product.purchaseCostCad;
+      const sinceDate = forecast?.dormancySinceDate ?? product.createdAt.slice(0, 10);
       const basisLabel =
         forecast?.dormancyBasis === 'consumption'
-          ? `last consumption ${forecast.lastConsumptionDate?.slice(0, 10)}`
+          ? `no consumption since ${sinceDate}`
           : forecast?.dormancyBasis === 'receipt'
-          ? `never consumed; last received ${prodMovements.find((m) => m.type === 'PURCHASE_RECEIVED')?.occurredAt.slice(0, 10) ?? 'on record'}`
-          : `never consumed; created ${product.createdAt.slice(0, 10)}`;
+          ? `no consumption since receipt on ${sinceDate} (never consumed)`
+          : `no consumption since creation on ${sinceDate} (never consumed)`;
 
       if (daysDormant >= 180) {
         insights.push({
@@ -916,11 +1078,11 @@ export function computeIntelligenceInsights(
           productId: product.id,
           sku: product.sku,
           productName: product.name,
-          headline: `${product.sku} has ${daysDormant} days without repair consumption (obsolescence risk review prompt)`,
-          whatDetected: `Zero repair consumption recorded for ${daysDormant} days (${basisLabel}). Dormancy alone never labels a part obsolete; this is an extended-dormancy review prompt, not a write-off determination.`,
+          headline: `${product.sku} has no consumption since ${sinceDate} (${daysDormant}d — obsolescence risk review prompt)`,
+          whatDetected: `${daysDormant} days elapsed with ${basisLabel}. Dormancy alone never labels a part obsolete; this is an extended-dormancy review prompt, not a write-off determination.`,
           whyItMatters:
             'Extended non-consumption over 180+ days ties up working capital and warrants confirming whether compatible vehicles still visit the shop or if shelf-life limits apply.',
-          supportingData: `On Hand: ${product.quantityOnHand} · Days Without Consumption: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
+          supportingData: `On Hand: ${product.quantityOnHand} · Dormancy: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
             2
           )} CAD · Rule: Slow-Moving 90–104d; Long-Dormant Stock 105–179d; Obsolescence Risk review prompt ≥ 180d (not a write-off determination).`,
           financialImpact: `$${tiedUp.toFixed(2)} CAD tied up in extended-dormant inventory (${product.quantityOnHand} × $${product.purchaseCostCad.toFixed(
@@ -938,11 +1100,11 @@ export function computeIntelligenceInsights(
           productId: product.id,
           sku: product.sku,
           productName: product.name,
-          headline: `${product.sku} is long-dormant stock (${daysDormant} days without repair consumption)`,
-          whatDetected: `Zero repair consumption recorded for ${daysDormant} days (${basisLabel}). Dormancy alone indicates low turnover rather than obsolescence.`,
+          headline: `${product.sku} is long-dormant (${basisLabel}, ${daysDormant}d)`,
+          whatDetected: `${daysDormant} days elapsed with ${basisLabel}. Dormancy alone indicates low turnover rather than obsolescence.`,
           whyItMatters:
             'Long-dormant components lock up working capital in bays or shelving that could fund faster-moving service consumables.',
-          supportingData: `On Hand: ${product.quantityOnHand} · Days Without Consumption: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
+          supportingData: `On Hand: ${product.quantityOnHand} · Dormancy: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
             2
           )} CAD · Rule: Slow-Moving 90–104d; Long-Dormant Stock 105–179d; Obsolescence Risk review prompt ≥ 180d.`,
           financialImpact: `$${tiedUp.toFixed(2)} CAD tied up in long-dormant inventory (${product.quantityOnHand} × $${product.purchaseCostCad.toFixed(
@@ -962,11 +1124,11 @@ export function computeIntelligenceInsights(
           productId: product.id,
           sku: product.sku,
           productName: product.name,
-          headline: `${product.sku} has had no repair consumption for ${daysDormant} days`,
-          whatDetected: `Zero repair consumption recorded for ${daysDormant} days (${basisLabel}).`,
+          headline: `${product.sku} is slow-moving (${basisLabel}, ${daysDormant}d)`,
+          whatDetected: `${daysDormant} days elapsed with ${basisLabel}.`,
           whyItMatters:
             'Slow-moving parts lock up working capital in shelving that could support higher-turn maintenance parts.',
-          supportingData: `On Hand: ${product.quantityOnHand} · Days Without Consumption: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
+          supportingData: `On Hand: ${product.quantityOnHand} · Dormancy: ${daysDormant}d (${basisLabel}) · Unit Cost: $${product.purchaseCostCad.toFixed(
             2
           )} CAD · Rule: Slow-Moving 90–104d (or 90–104d since receipt/creation if never consumed); Long-Dormant Stock 105–179d; Obsolescence Risk ≥ 180d.`,
           financialImpact: `$${tiedUp.toFixed(2)} CAD tied up in slow-moving inventory (${product.quantityOnHand} × $${product.purchaseCostCad.toFixed(
@@ -1089,9 +1251,9 @@ export function computeIntelligenceInsights(
 
 export interface InventoryAlertItem {
   id: string;
-  alertType: 'Out of Stock' | 'Low Stock' | 'Excess Stock';
-  badges: ('Out of Stock' | 'Low Stock' | 'Excess Stock')[];
-  severity: 'critical' | 'warning';
+  alertType: 'Out of Stock' | 'Low Stock' | 'Low — covered by inbound' | 'Excess Stock';
+  badges: ('Out of Stock' | 'Low Stock' | 'Low — covered by inbound' | 'Excess Stock')[];
+  severity: 'critical' | 'warning' | 'info';
   product: Product;
   availableQuantity: number;
   quantityOnOrder: number;
@@ -1108,21 +1270,21 @@ export function computeInventoryAlerts(
   purchaseOrders: PurchaseOrder[]
 ): InventoryAlertItem[] {
   const supplierMap = new Map(suppliers.map((s) => [s.id, s]));
-  const forecasts = computeForecasts(products, movements, purchaseOrders, 90);
+  const forecasts = computeForecasts(products, movements, purchaseOrders, 90, suppliers);
   const forecastMap = new Map(forecasts.map((f) => [f.productId, f]));
   const alerts: InventoryAlertItem[] = [];
   const now = Date.now();
 
   for (const product of products) {
-    const statuses = getProductStockStatuses(product);
+    const statuses = getProductStockStatuses(product, purchaseOrders);
     if (statuses.includes('Archived') || statuses.includes('Healthy')) {
       continue;
     }
 
     const supplier = supplierMap.get(product.supplierId);
     const available = getAvailableQuantity(product);
-    const onOrder = getQuantityOnOrder(product.id, purchaseOrders);
-    const effectivePosition = available + onOrder;
+    const inbound = getInboundBreakdown(product.id, purchaseOrders);
+    const onOrder = inbound.totalOnOrder;
     const forecast = forecastMap.get(product.id);
     const isReliableForecast =
       forecast?.confidence === 'High' || forecast?.confidence === 'Medium';
@@ -1131,12 +1293,14 @@ export function computeInventoryAlerts(
     const coverDays =
       isReliableForecast && adu > 0 ? Math.round((available / adu) * 10) / 10 : null;
 
-    const badges: ('Out of Stock' | 'Low Stock' | 'Excess Stock')[] = [];
+    const badges: InventoryAlertItem['badges'] = [];
     if (statuses.includes('Out of Stock')) {
       badges.push('Out of Stock');
     } else {
-      if (statuses.includes('Low Stock') && effectivePosition <= product.reorderPoint) {
+      if (statuses.includes('Low Stock')) {
         badges.push('Low Stock');
+      } else if (statuses.includes('Low — covered by inbound')) {
+        badges.push('Low — covered by inbound');
       }
       if (statuses.includes('Excess Stock')) {
         badges.push('Excess Stock');
@@ -1161,19 +1325,27 @@ export function computeInventoryAlerts(
         onOrder > 0
           ? `Expedite ${onOrder} unit(s) on open PO from ${supplier?.name ?? 'supplier'}.`
           : `Create Draft PO with ${supplier?.name ?? 'supplier'} (${supplier?.leadTimeDays ?? 3}d lead).`;
-    } else if (badges.includes('Low Stock') && badges.includes('Excess Stock')) {
+    } else if (
+      (badges.includes('Low Stock') || badges.includes('Low — covered by inbound')) &&
+      badges.includes('Excess Stock')
+    ) {
       recommendedAction = `Resolve reservations first: ${product.reservedQuantity} reserved unit(s) drop available to ${available} while ${product.quantityOnHand} on hand exceeds Max (${product.maxStockLevel}); audit and release stale reservations before ordering.`;
+    } else if (badges.includes('Low — covered by inbound')) {
+      recommendedAction = `Low — covered by inbound: monitor ${inbound.reliableOnOrder} non-overdue inbound unit(s) on open PO; no additional PO required.`;
     } else if (badges.includes('Low Stock')) {
       recommendedAction =
-        onOrder > 0
+        inbound.atRiskOverdueOnOrder > 0
+          ? `${inbound.atRiskOverdueOnOrder} unit(s) on overdue PO(s) at risk — follow up or order replacement (${supplier?.leadTimeDays ?? 3}d lead).`
+          : onOrder > 0
           ? `Monitor ${onOrder} inbound unit(s); verify reserve allocations.`
           : `Review replenishment quantity and draft PO (${supplier?.leadTimeDays ?? 3}d lead).`;
     } else {
       const excessQty = product.quantityOnHand - product.maxStockLevel;
+      const obsDays = forecast?.observationDays ?? 90;
       if (isPreliminaryForecast) {
         recommendedAction = `Cover unreliable (insufficient history); hold discretionary reorders for ${excessQty} unit(s) above Max (${product.maxStockLevel}).`;
       } else if (coverDays === null) {
-        recommendedAction = `Pause reorders; ${excessQty} unit(s) above Max (${product.maxStockLevel}) with no recorded consumption in 90d.`;
+        recommendedAction = `Pause reorders; ${excessQty} unit(s) above Max (${product.maxStockLevel}) with no recorded consumption in ${obsDays}d.`;
       } else if (coverDays > 90) {
         recommendedAction = `Pause reorders; ${excessQty} unit(s) above Max (${product.maxStockLevel}) (~${coverDays}d cover).`;
       } else if (coverDays < 45) {
@@ -1183,11 +1355,19 @@ export function computeInventoryAlerts(
       }
     }
 
+    const severity: InventoryAlertItem['severity'] =
+      primaryType === 'Out of Stock' ||
+      (badges.includes('Low Stock') && available <= product.minStockThreshold)
+        ? 'critical'
+        : primaryType === 'Low — covered by inbound'
+        ? 'info'
+        : 'warning';
+
     alerts.push({
       id: `alert-${product.id}`,
       alertType: primaryType,
       badges,
-      severity: primaryType === 'Out of Stock' || (badges.includes('Low Stock') && available <= product.minStockThreshold) ? 'critical' : 'warning',
+      severity,
       product,
       availableQuantity: available,
       quantityOnOrder: onOrder,
@@ -1199,7 +1379,12 @@ export function computeInventoryAlerts(
   }
 
   return alerts.sort((a, b) => {
-    const typeRank = { 'Out of Stock': 0, 'Low Stock': 1, 'Excess Stock': 2 };
+    const typeRank = {
+      'Out of Stock': 0,
+      'Low Stock': 1,
+      'Excess Stock': 2,
+      'Low — covered by inbound': 3,
+    };
     return typeRank[a.alertType] - typeRank[b.alertType];
   });
 }
@@ -1214,6 +1399,7 @@ export interface DashboardMetrics {
   totalReservedUnits: number;
   totalAvailableUnits: number;
   lowStockCount: number;
+  lowCoveredByInboundCount: number;
   outOfStockCount: number;
   excessStockCount: number;
   replenishmentCount: number;
@@ -1230,6 +1416,7 @@ export interface DashboardMetrics {
   healthDistribution: {
     healthy: number;
     lowStock: number;
+    lowCoveredByInbound: number;
     outOfStock: number;
     excess: number;
   };
@@ -1254,6 +1441,7 @@ export function computeDashboardMetrics(
   let totalReservedUnits = 0;
   let totalAvailableUnits = 0;
   let lowStockCount = 0;
+  let lowCoveredByInboundCount = 0;
   let outOfStockCount = 0;
   let excessStockCount = 0;
   let healthyCount = 0;
@@ -1269,18 +1457,12 @@ export function computeDashboardMetrics(
     totalReservedUnits += p.reservedQuantity;
     totalAvailableUnits += getAvailableQuantity(p);
 
-    const statuses = getProductStockStatuses(p);
-    if (statuses.includes('Out of Stock')) {
-      outOfStockCount++;
-    } else {
-      const hasUncoveredLow =
-        statuses.includes('Low Stock') &&
-        getAvailableQuantity(p) + getQuantityOnOrder(p.id, purchaseOrders) <= p.reorderPoint;
-      const hasExcess = statuses.includes('Excess Stock');
-      if (hasUncoveredLow) lowStockCount++;
-      if (hasExcess) excessStockCount++;
-      if (!hasUncoveredLow && !hasExcess) healthyCount++;
-    }
+    const statuses = getProductStockStatuses(p, purchaseOrders);
+    if (statuses.includes('Out of Stock')) outOfStockCount++;
+    if (statuses.includes('Low Stock')) lowStockCount++;
+    if (statuses.includes('Low — covered by inbound')) lowCoveredByInboundCount++;
+    if (statuses.includes('Excess Stock')) excessStockCount++;
+    if (statuses.includes('Healthy')) healthyCount++;
 
     const prev = catMap.get(p.category) ?? { valueCad: 0, units: 0 };
     catMap.set(p.category, {
@@ -1289,7 +1471,7 @@ export function computeDashboardMetrics(
     });
   }
 
-  const forecasts = computeForecasts(activeProducts, movements, purchaseOrders, 90);
+  const forecasts = computeForecasts(activeProducts, movements, purchaseOrders, 90, suppliers);
   const slowMovingIds = new Set(
     forecasts
       .filter((f) => f.daysDormant !== null && f.daysDormant >= 90)
@@ -1425,6 +1607,7 @@ export function computeDashboardMetrics(
     totalReservedUnits,
     totalAvailableUnits,
     lowStockCount,
+    lowCoveredByInboundCount,
     outOfStockCount,
     excessStockCount,
     replenishmentCount: recs.length,
@@ -1441,6 +1624,7 @@ export function computeDashboardMetrics(
     healthDistribution: {
       healthy: healthyCount,
       lowStock: lowStockCount,
+      lowCoveredByInbound: lowCoveredByInboundCount,
       outOfStock: outOfStockCount,
       excess: excessStockCount,
     },

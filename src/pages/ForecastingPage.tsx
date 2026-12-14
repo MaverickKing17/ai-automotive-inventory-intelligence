@@ -5,10 +5,10 @@ import { computeForecasts, formatAduDisplay } from '../services/inventoryEngine'
 import { ForecastConfidence } from '../types/inventory';
 
 const WINDOWS = [
-  { label: '30-Day Window', days: 30 },
-  { label: '60-Day Window', days: 60 },
-  { label: '90-Day Window', days: 90 },
-  { label: '180-Day Window', days: 180 },
+  { label: '30-Day Window (Max: Medium)', days: 30, canReachHigh: false },
+  { label: '60-Day Window', days: 60, canReachHigh: true },
+  { label: '90-Day Window', days: 90, canReachHigh: true },
+  { label: '180-Day Window', days: 180, canReachHigh: true },
 ];
 
 export const ForecastingPage: React.FC = () => {
@@ -18,19 +18,23 @@ export const ForecastingPage: React.FC = () => {
 
   const forecasts = useMemo(
     () =>
-      computeForecasts(visibleProducts, state.movements, state.purchaseOrders, windowDays).sort(
-        (a, b) => {
-          const aDays =
-            a.interimStockoutDays ?? a.inboundAdjustedDaysRemaining ?? a.estimatedDaysRemaining;
-          const bDays =
-            b.interimStockoutDays ?? b.inboundAdjustedDaysRemaining ?? b.estimatedDaysRemaining;
-          if (aDays === null && bDays === null) return 0;
-          if (aDays === null) return 1;
-          if (bDays === null) return -1;
-          return aDays - bDays;
-        }
-      ),
-    [visibleProducts, state.movements, state.purchaseOrders, windowDays]
+      computeForecasts(
+        visibleProducts,
+        state.movements,
+        state.purchaseOrders,
+        windowDays,
+        state.suppliers
+      ).sort((a, b) => {
+        const aDays =
+          a.interimStockoutDays ?? a.inboundAdjustedDaysRemaining ?? a.estimatedDaysRemaining;
+        const bDays =
+          b.interimStockoutDays ?? b.inboundAdjustedDaysRemaining ?? b.estimatedDaysRemaining;
+        if (aDays === null && bDays === null) return 0;
+        if (aDays === null) return 1;
+        if (bDays === null) return -1;
+        return aDays - bDays;
+      }),
+    [visibleProducts, state.movements, state.purchaseOrders, windowDays, state.suppliers]
   );
 
   const filtered = useMemo(
@@ -73,10 +77,10 @@ export const ForecastingPage: React.FC = () => {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-display font-semibold text-slate-100">
-            Demand Forecasting & Consumption Runway
+            Demand Forecasting &amp; Consumption Runway
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Deterministic consumption rates derived exclusively from recorded repair job movements—with explicit confidence levels and data-quality disclosures.
+            Deterministic consumption rates derived exclusively from post-creation repair job movements across observed calendar days—with lumpiness penalties, lead-time demand, and explicit confidence disclosures.
           </p>
         </div>
 
@@ -86,6 +90,11 @@ export const ForecastingPage: React.FC = () => {
               <button
                 key={w.days}
                 type="button"
+                title={
+                  w.canReachHigh
+                    ? `${w.days}-day lookback window`
+                    : 'Cannot reach High confidence (High requires ≥45d span between events)'
+                }
                 onClick={() => setWindowDays(w.days)}
                 className={`px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap ${
                   windowDays === w.days
@@ -105,7 +114,9 @@ export const ForecastingPage: React.FC = () => {
             className="bg-[#12161E] border border-[#222936] rounded-md px-3 py-2 text-xs text-slate-200"
           >
             <option value="ALL">All Confidence Levels</option>
-            <option value="High">High Confidence</option>
+            <option value="High">
+              {windowDays < 45 ? 'High Confidence (Requires ≥45d window)' : 'High Confidence'}
+            </option>
             <option value="Medium">Medium Confidence</option>
             <option value="Preliminary">Preliminary Only</option>
             <option value="Unavailable">Unavailable</option>
@@ -121,7 +132,10 @@ export const ForecastingPage: React.FC = () => {
             {windowDays}-Day Movement Window
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            Only REPAIR_CONSUMED transactions are counted in usage velocity.
+            {windowDays < 45
+              ? 'Max confidence in 30d window is Medium (High requires ≥45d event span). '
+              : ''}
+            Counts post-creation REPAIR_CONSUMED divided by observed days since creation.
           </div>
         </div>
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
@@ -130,7 +144,7 @@ export const ForecastingPage: React.FC = () => {
             {upcomingShortages} SKU(s)
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            Estimated from inbound-adjusted stock (available + on order) ÷ daily usage.
+            Day-by-day simulation across max(last arrival, lead + 30d review); overdue POs excluded as at-risk.
           </div>
         </div>
         <div className="bg-[#12161E] border border-[#222936] rounded-lg p-4">
@@ -139,7 +153,7 @@ export const ForecastingPage: React.FC = () => {
             {preliminaryCount} SKU(s)
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            Flagged honestly rather than fabricating accuracy.
+            Flagged honestly (including severely lumpy demand) rather than fabricating accuracy.
           </div>
         </div>
       </div>
@@ -153,12 +167,13 @@ export const ForecastingPage: React.FC = () => {
                 <th className="py-3 px-4">SKU / Part</th>
                 <th className="py-3 px-3 text-right">Available</th>
                 <th className="py-3 px-3 text-right">On Order</th>
-                <th className="py-3 px-3">Historical Data Period</th>
+                <th className="py-3 px-3">Observed Window / History</th>
                 <th className="py-3 px-3 text-right">Avg Daily / Monthly</th>
+                <th className="py-3 px-3 text-right">LTD / Suggested ROP</th>
                 <th className="py-3 px-3 text-right">Est. Days Left</th>
                 <th className="py-3 px-3">Expected Shortage Date</th>
                 <th className="py-3 px-3">Confidence</th>
-                <th className="py-3 px-4">Data Limitations & Context</th>
+                <th className="py-3 px-4">Data Limitations &amp; Context</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E2532]">
@@ -171,6 +186,7 @@ export const ForecastingPage: React.FC = () => {
                     day: 'numeric',
                     timeZone: 'UTC',
                   }).format(new Date(`${iso}T00:00:00Z`));
+                const isReliable = f.confidence === 'High' || f.confidence === 'Medium';
                 return (
                   <tr key={f.productId} className="hover:bg-[#171C26]">
                     <td className="py-3 px-4">
@@ -191,16 +207,16 @@ export const ForecastingPage: React.FC = () => {
                     </td>
                     <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
                       <div>
-                        {f.observationDays}d basis · {f.totalConsumedInWindow} used ({f.consumptionEvents}x)
+                        {f.totalConsumedInWindow} used ÷ {f.observationDays}d ({f.consumptionEvents}x)
                       </div>
                       <div className="text-[11px] text-slate-500">
                         {f.historySpanDays > 0
-                          ? `${f.historySpanDays}d active history span`
+                          ? `${f.historySpanDays}d active event span`
                           : 'No consumption history'}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                      {f.confidence === 'Preliminary' || f.confidence === 'Unavailable' ? (
+                      {!isReliable ? (
                         <div>
                           <div className="text-slate-500">—</div>
                           <div className="text-[11px] text-amber-300/80 font-sans">
@@ -211,9 +227,27 @@ export const ForecastingPage: React.FC = () => {
                         <>
                           <div>{formatAduDisplay(f.averageDailyUsage)}/d</div>
                           <div className="text-[11px] text-slate-400">
-                            {f.averageMonthlyUsage.toFixed(1)}/mo
+                            {f.averageMonthlyUsage.toFixed(1)}/mo ({f.observationDays}d)
                           </div>
                         </>
+                      )}
+                    </td>
+                    <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                      {isReliable && f.leadTimeDemand !== null ? (
+                        <div>
+                          <div className="text-slate-200">
+                            LTD {f.leadTimeDemand.toFixed(1)} ({f.leadTimeDays}d)
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              f.ropBelowLeadTimeDemand ? 'text-amber-300 font-semibold' : 'text-slate-400'
+                            }`}
+                          >
+                            Sug. ROP {f.suggestedReorderPoint} · Cfg {f.reorderPoint}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-500">— (Cfg {f.reorderPoint})</span>
                       )}
                     </td>
                     <td
@@ -238,6 +272,8 @@ export const ForecastingPage: React.FC = () => {
                                 ? 'text-rose-300'
                                 : f.overdueInboundAtRisk
                                 ? 'text-amber-300'
+                                : !f.coveredByInboundStock && f.quantityOnOrder > 0
+                                ? 'text-amber-300'
                                 : 'text-cyan-400'
                             }`}
                           >
@@ -255,7 +291,7 @@ export const ForecastingPage: React.FC = () => {
                       )}
                     </td>
                     <td className="py-3 px-3 font-mono tabular-nums text-slate-300 whitespace-nowrap">
-                      {f.confidence === 'Preliminary' || f.confidence === 'Unavailable' ? (
+                      {!isReliable ? (
                         <span className="text-slate-500">—</span>
                       ) : f.coveredByInboundStock ? (
                         <span className="font-sans font-medium text-emerald-400">
@@ -297,6 +333,14 @@ export const ForecastingPage: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-4 text-[11px] text-slate-400 max-w-[300px] space-y-1">
+                      {f.ropBelowLeadTimeDemand && f.leadTimeDemand !== null && (
+                        <div className="flex items-start gap-1.5 text-amber-300 font-medium">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>
+                            Configured ROP ({f.reorderPoint}) &lt; Lead-Time Demand ({f.leadTimeDemand.toFixed(1)}); suggested ROP is {f.suggestedReorderPoint} (LTD + {f.safetyStockLevel} safety).
+                          </span>
+                        </div>
+                      )}
                       {f.dataQualityWarning && (
                         <div className="flex items-start gap-1.5 text-amber-300/90">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -309,9 +353,9 @@ export const ForecastingPage: React.FC = () => {
                           <span>{f.seasonalNote}</span>
                         </div>
                       )}
-                      {!f.dataQualityWarning && !f.seasonalNote && (
+                      {!f.dataQualityWarning && !f.seasonalNote && !f.ropBelowLeadTimeDemand && (
                         <span className="text-slate-500">
-                          {f.consumptionEvents} repair consumption events across {f.historySpanDays} days.
+                          {f.consumptionEvents} repair consumption events across {f.historySpanDays}d event span ({f.observationDays}d denominator).
                         </span>
                       )}
                     </td>

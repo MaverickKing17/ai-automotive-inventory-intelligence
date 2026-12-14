@@ -26,8 +26,8 @@ export const ReportsPage: React.FC = () => {
   );
 
   const forecasts = useMemo(
-    () => computeForecasts(visibleProducts, state.movements, state.purchaseOrders, 90),
-    [visibleProducts, state.movements, state.purchaseOrders]
+    () => computeForecasts(visibleProducts, state.movements, state.purchaseOrders, 90, state.suppliers),
+    [visibleProducts, state.movements, state.purchaseOrders, state.suppliers]
   );
 
   const slowMovingItems = useMemo(() => {
@@ -43,6 +43,7 @@ export const ReportsPage: React.FC = () => {
           onHand: p.quantityOnHand,
           valueCad: p.quantityOnHand * p.purchaseCostCad,
           daysDormant: f.daysDormant ?? 0,
+          dormancySinceDate: f.dormancySinceDate ?? p.createdAt.slice(0, 10),
         };
       });
   }, [forecasts, visibleProducts]);
@@ -344,7 +345,7 @@ export const ReportsPage: React.FC = () => {
                 <th className="py-2.5 px-4">SKU</th>
                 <th className="py-2.5 px-3">Part Name</th>
                 <th className="py-2.5 px-3">Category</th>
-                <th className="py-2.5 px-3 text-right">Days Dormant</th>
+                <th className="py-2.5 px-3 text-right">Consumption Dormancy</th>
                 <th className="py-2.5 px-3 text-right">On Hand</th>
                 <th className="py-2.5 px-4 text-right">Capital Tied Up (CAD)</th>
               </tr>
@@ -363,7 +364,7 @@ export const ReportsPage: React.FC = () => {
                     <td className="py-2.5 px-3 text-slate-200">{item.name}</td>
                     <td className="py-2.5 px-3 text-slate-400">{item.category}</td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-400">
-                      {item.daysDormant}d
+                      {item.daysDormant}d · no consumption since {item.dormancySinceDate}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">
                       {item.onHand}

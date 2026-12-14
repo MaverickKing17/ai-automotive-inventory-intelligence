@@ -8,6 +8,7 @@ import {
   computeIntelligenceInsights,
   formatAduDisplay,
   getAvailableQuantity,
+  getProductStockStatuses,
   getQuantityOnOrder,
 } from '../services/inventoryEngine';
 import { IntelligenceCategory, NavSection } from '../types/inventory';
@@ -18,7 +19,7 @@ interface IntelligencePageProps {
 
 const EXAMPLE_QUESTIONS = [
   'Which parts are running low?',
-  'What products have not moved in 90 days?',
+  'What products have no repair consumption in 90+ days?',
   'Which products have the highest consumption?',
   'What is the current inventory value?',
   'Which products may run out within 14 days?',
@@ -103,7 +104,13 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
   );
 
   const buildInventorySnapshot = () => {
-    const forecasts = computeForecasts(visibleProducts, state.movements, state.purchaseOrders, 90);
+    const forecasts = computeForecasts(
+      visibleProducts,
+      state.movements,
+      state.purchaseOrders,
+      90,
+      state.suppliers
+    );
     const forecastMap = new Map(forecasts.map((f) => [f.productId, f]));
     const metrics = computeDashboardMetrics(
       visibleProducts,
@@ -124,6 +131,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
         totalActiveSkus: metrics.totalActiveSkus,
         totalUnitsOnHand: metrics.totalUnitsOnHand,
         lowStockCount: metrics.lowStockCount,
+        lowCoveredByInboundCount: metrics.lowCoveredByInboundCount,
         outOfStockCount: metrics.outOfStockCount,
         slowMovingValueCad: Math.round(metrics.slowMovingValueCad * 100) / 100,
       },
@@ -145,6 +153,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             purchaseCostCad: p.purchaseCostCad,
             valueCad: Math.round(p.quantityOnHand * p.purchaseCostCad * 100) / 100,
             consumed90d: f?.totalConsumedInWindow ?? 0,
+            observationDays: f?.observationDays ?? 90,
             avgDailyUsage:
               f && (f.confidence === 'High' || f.confidence === 'Medium')
                 ? Math.round(f.averageDailyUsage * 10000) / 10000
@@ -164,7 +173,13 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
 
   const runDeterministicQuery = (qText: string) => {
     const q = qText.toLowerCase();
-    const forecasts = computeForecasts(visibleProducts, state.movements, state.purchaseOrders, 90);
+    const forecasts = computeForecasts(
+      visibleProducts,
+      state.movements,
+      state.purchaseOrders,
+      90,
+      state.suppliers
+    );
     const forecastMap = new Map(forecasts.map((f) => [f.productId, f]));
     const active = visibleProducts.filter((p) => p.status !== 'Archived');
     const totalVal = active.reduce((s, p) => s + p.quantityOnHand * p.purchaseCostCad, 0);
@@ -172,94 +187,12 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
     let facts = '';
     let estimates = '';
 
-    if (q.includes('low') || q.includes('out') || q.includes('short')) {
-      const outOfStock = active.filter((p) => p.quantityOnHand <= 0);
-      const uncoveredLow = active.filter((p) => {
-        if (p.quantityOnHand <= 0) return false;
-        const avail = getAvailableQuantity(p);
-        const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
-        return avail <= p.reorderPoint && avail + onOrder <= p.reorderPoint;
-      });
-      const inboundCovered = active.filter((p) => {
-        if (p.quantityOnHand <= 0) return false;
-        const avail = getAvailableQuantity(p);
-        const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
-        return avail <= p.reorderPoint && avail + onOrder > p.reorderPoint;
-      });
-      const flagged = [...outOfStock, ...uncoveredLow];
-
-      if (flagged.length === 0) {
-        facts =
-          inboundCovered.length > 0
-            ? `No active SKUs are currently out of stock or flagged as uncovered Low Stock (${inboundCovered.length} SKU(s) have available ≤ ROP but are already covered by inbound purchase orders and are not low stock).`
-            : 'No active SKUs are currently out of stock or flagged as uncovered Low Stock.';
-      } else {
-        const lines = flagged.map((p) => {
-          const avail = getAvailableQuantity(p);
-          const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
-          const isLowAndExcess = p.maxStockLevel > 0 && p.quantityOnHand > p.maxStockLevel;
-          const label =
-            p.quantityOnHand <= 0
-              ? 'Out of Stock'
-              : isLowAndExcess
-              ? 'Low Stock + Excess Stock (resolve reservations first)'
-              : 'Low Stock';
-          return `- [${label}] ${p.sku} (${p.name}): On Hand ${p.quantityOnHand}, Reserved ${p.reservedQuantity}, Available ${avail}, Reorder Point ${p.reorderPoint}, On Order ${onOrder}`;
-        });
-        if (inboundCovered.length > 0) {
-          lines.push(
-            `Note: ${inboundCovered.length} additional SKU(s) (${inboundCovered
-              .map((p) => p.sku)
-              .join(', ')}) have available ≤ ROP but are covered by inbound stock and therefore not flagged as Low Stock.`
-          );
-        }
-        facts = lines.join('\n');
-      }
-      estimates =
-        'Recommendation: Open the Replenishment module to review uncovered reorder needs and draft purchase orders for human approval (resolve reservations first on any Low + Excess SKUs before ordering).';
-    } else if (q.includes('90') || q.includes('moved') || q.includes('slow') || q.includes('dormant')) {
-      const dormant = forecasts.filter(
-        (f) => f.daysDormant !== null && f.daysDormant >= 90
-      );
-      facts =
-        dormant.length === 0
-          ? 'All active SKUs with stock on hand have recorded repair consumption (or initial receipt) within the past 90 days.'
-          : dormant
-              .map((f) => {
-                const days = f.daysDormant ?? 0;
-                const tierLabel =
-                  days >= 180
-                    ? 'Obsolescence Risk (≥180d extended dormancy review prompt)'
-                    : days >= 105
-                    ? 'Long-Dormant Stock (105–179d)'
-                    : 'Slow-Moving (90–104d)';
-                return `- [${tierLabel}] ${f.sku} (${f.productName}): ${days} days without repair consumption (${
-                  f.dormancyBasis === 'consumption'
-                    ? 'since last consumption'
-                    : f.dormancyBasis === 'receipt'
-                    ? 'since receipt, never consumed'
-                    : 'since creation, never consumed'
-                }), ${f.availableQuantity} available.`;
-              })
-              .join('\n');
-      estimates =
-        'Recommendation: Slow-Moving (90–104d) and Long-Dormant Stock (105–179d) merit consumption monitoring and maxStockLevel checks; SKUs ≥ 180d trigger an Obsolescence Risk extended-dormancy review prompt for RMA eligibility or disposal review.';
-    } else if (q.includes('highest') || q.includes('consumption') || q.includes('top')) {
-      const top = [...forecasts]
-        .sort((a, b) => b.totalConsumedInWindow - a.totalConsumedInWindow)
-        .slice(0, 5);
-      facts = top
-        .map((f) => {
-          const isReliable = f.confidence === 'High' || f.confidence === 'Medium';
-          const rateText = isReliable
-            ? `${formatAduDisplay(f.averageDailyUsage)}/day, Confidence: ${f.confidence}`
-            : `Insufficient data for daily rate (Confidence: ${f.confidence})`;
-          return `- ${f.sku} (${f.productName}): ${f.totalConsumedInWindow} units consumed in 90d (${rateText}).`;
-        })
-        .join('\n');
-      estimates =
-        'Estimate: Based solely on recorded repair job consumption over the last 90 days; future demand may differ from historical run rates.';
-    } else if (q.includes('14') || q.includes('run out')) {
+    if (
+      q.includes('14') ||
+      q.includes('run out') ||
+      q.includes('runout') ||
+      q.includes('stockout')
+    ) {
       const soon = forecasts.filter((f) => {
         if (f.confidence !== 'High' && f.confidence !== 'Medium') return false;
         if (f.coveredByInboundStock) return false;
@@ -277,11 +210,111 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
                       ? 'interim shelf stockout today'
                       : `~${f.interimStockoutDays} days until interim shelf stockout`
                     : `~${f.inboundAdjustedDaysRemaining} days inbound-adjusted runway`;
-                return `- ${f.sku} (${f.productName}): ${f.availableQuantity} available, ${f.quantityOnOrder} on order, ${formatAduDisplay(f.averageDailyUsage)}/day usage -> ${daysText} (${f.confidence} confidence).`;
+                return `- ${f.sku} (${f.productName}): ${f.availableQuantity} available, ${f.quantityOnOrder} on order, ${formatAduDisplay(f.averageDailyUsage)}/day (${f.totalConsumedInWindow} ÷ ${f.observationDays}d) -> ${daysText} (${f.confidence} confidence).`;
               })
               .join('\n');
       estimates =
-        'Note: Days remaining uses High/Medium-confidence 90-day usage history and accounts for expected inbound deliveries.';
+        'Note: Days remaining uses High/Medium-confidence observed usage history and accounts for non-overdue expected inbound deliveries.';
+    } else if (
+      q.includes('90') ||
+      q.includes('dormant') ||
+      q.includes('slow') ||
+      q.includes('no consumption') ||
+      q.includes('no repair consumption') ||
+      q.includes('without consumption') ||
+      q.includes('moved')
+    ) {
+      const dormant = forecasts.filter(
+        (f) => f.daysDormant !== null && f.daysDormant >= 90
+      );
+      facts =
+        dormant.length === 0
+          ? 'All active SKUs with stock on hand have recorded repair consumption within the past 90 days.'
+          : dormant
+              .map((f) => {
+                const days = f.daysDormant ?? 0;
+                const sinceDate = f.dormancySinceDate ?? 'creation';
+                const tierLabel =
+                  days >= 180
+                    ? 'Obsolescence Risk (≥180d extended dormancy review prompt)'
+                    : days >= 105
+                    ? 'Long-Dormant Stock (105–179d)'
+                    : 'Slow-Moving (90–104d)';
+                const basisSuffix =
+                  f.dormancyBasis === 'consumption'
+                    ? `no consumption since ${sinceDate}`
+                    : f.dormancyBasis === 'receipt'
+                    ? `no consumption since receipt on ${sinceDate}`
+                    : `no consumption since creation on ${sinceDate}`;
+                return `- [${tierLabel}] ${f.sku} (${f.productName}): ${basisSuffix} (${days}d), ${f.availableQuantity} available.`;
+              })
+              .join('\n');
+      estimates =
+        'Recommendation: Slow-Moving (90–104d) and Long-Dormant Stock (105–179d) merit consumption monitoring and maxStockLevel checks; SKUs ≥ 180d trigger an Obsolescence Risk extended-dormancy review prompt for RMA eligibility or disposal review.';
+    } else if (
+      /\blow\b/.test(q) ||
+      /\bout\s+of\s+stock\b/.test(q) ||
+      /\bshort(age|ages)?\b/.test(q) ||
+      /\breorder\b/.test(q) ||
+      /\boos\b/.test(q)
+    ) {
+      const outOfStock = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Out of Stock')
+      );
+      const uncoveredLow = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Low Stock')
+      );
+      const inboundCovered = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Low — covered by inbound')
+      );
+      const flagged = [...outOfStock, ...uncoveredLow];
+
+      if (flagged.length === 0) {
+        facts =
+          inboundCovered.length > 0
+            ? `No active SKUs are currently Out of Stock (${outOfStock.length}) or Low Stock (${uncoveredLow.length}). ${inboundCovered.length} SKU(s) are classified as Low — covered by inbound.`
+            : 'No active SKUs are currently Out of Stock or flagged as Low Stock.';
+      } else {
+        const lines = flagged.map((p) => {
+          const statuses = getProductStockStatuses(p, state.purchaseOrders);
+          const avail = getAvailableQuantity(p);
+          const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
+          const isLowAndExcess = statuses.includes('Excess Stock');
+          const label = statuses.includes('Out of Stock')
+            ? 'Out of Stock'
+            : isLowAndExcess
+            ? 'Low Stock + Excess Stock (resolve reservations first)'
+            : 'Low Stock';
+          return `- [${label}] ${p.sku} (${p.name}): On Hand ${p.quantityOnHand}, Reserved ${p.reservedQuantity}, Available ${avail}, Reorder Point ${p.reorderPoint}, On Order ${onOrder}`;
+        });
+        if (inboundCovered.length > 0) {
+          for (const p of inboundCovered) {
+            const avail = getAvailableQuantity(p);
+            const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
+            lines.push(
+              `- [Low — covered by inbound] ${p.sku} (${p.name}): On Hand ${p.quantityOnHand}, Reserved ${p.reservedQuantity}, Available ${avail}, Reorder Point ${p.reorderPoint}, On Order ${onOrder} (non-overdue inbound covers gap).`
+            );
+          }
+        }
+        facts = lines.join('\n');
+      }
+      estimates =
+        'Recommendation: Open the Replenishment module to review uncovered Low Stock and Out of Stock items and draft purchase orders for human approval (resolve reservations first on any Low + Excess SKUs before ordering).';
+    } else if (q.includes('highest') || q.includes('consumption') || q.includes('top')) {
+      const top = [...forecasts]
+        .sort((a, b) => b.totalConsumedInWindow - a.totalConsumedInWindow)
+        .slice(0, 5);
+      facts = top
+        .map((f) => {
+          const isReliable = f.confidence === 'High' || f.confidence === 'Medium';
+          const rateText = isReliable
+            ? `${formatAduDisplay(f.averageDailyUsage)}/day (${f.totalConsumedInWindow} ÷ ${f.observationDays}d), Confidence: ${f.confidence}`
+            : `Insufficient data for daily rate (Confidence: ${f.confidence})`;
+          return `- ${f.sku} (${f.productName}): ${f.totalConsumedInWindow} units consumed in ${f.observationDays}d (${rateText}).`;
+        })
+        .join('\n');
+      estimates =
+        'Estimate: Based solely on recorded repair job consumption during each SKU’s observed window; future demand may differ from historical run rates.';
     } else if (q.includes('high') || q.includes('excess')) {
       const excess = active.filter((p) => p.maxStockLevel > 0 && p.quantityOnHand > p.maxStockLevel);
       facts =
@@ -290,11 +323,12 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
           : excess
               .map((p) => {
                 const f = forecastMap.get(p.id);
+                const obsDays = f?.observationDays ?? 90;
                 const onOrder = getQuantityOnOrder(p.id, state.purchaseOrders);
                 const isReliable = f?.confidence === 'High' || f?.confidence === 'Medium';
                 let tierGuidance: string;
                 if (!f || f.totalConsumedInWindow === 0 || f.confidence === 'Unavailable') {
-                  tierGuidance = 'no recorded 90d consumption — pause reorders and review for RMA/write-down';
+                  tierGuidance = `no recorded ${obsDays}d consumption — pause reorders and review for RMA/write-down`;
                 } else if (!isReliable) {
                   tierGuidance =
                     'cover unreliable (insufficient history) — gather 21+ days of history before pausing reorders';
@@ -316,13 +350,20 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
       estimates =
         'Recommendation: Cover <45d is informational only while stock turns over; 45–90d recommends holding discretionary top-ups; >90d cover or zero consumption recommends pausing reorders. Preliminary forecasts show cover as unreliable until 21+ days of history accrue.';
     } else {
+      const outCount = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Out of Stock')
+      ).length;
+      const lowCount = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Low Stock')
+      ).length;
+      const inboundLowCount = active.filter((p) =>
+        getProductStockStatuses(p, state.purchaseOrders).includes('Low — covered by inbound')
+      ).length;
       facts = `Active SKUs: ${active.length} · Total Inventory Valuation (at cost): ${formatCad(
         totalVal
-      )} CAD · Low/Out-of-Stock Alerts: ${
-        insights.filter((i) => i.category === 'Low Stock' || i.category === 'Out of Stock').length
-      }.`;
+      )} CAD · Out of Stock: ${outCount} · Low Stock: ${lowCount} · Low — covered by inbound: ${inboundLowCount}.`;
       estimates =
-        'Note: Executed via deterministic ledger query (no LLM inference). Ask about low stock, 90-day dormant parts, 14-day runway, excess stock, or top consumption.';
+        'Note: Executed via deterministic ledger query (no LLM inference). Ask about low stock, 90+ day no-consumption parts, 14-day runway, excess stock, or top consumption.';
     }
 
     setAssistantError(null);
@@ -439,7 +480,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
             type="text"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Ask about low-stock parts, 90-day dormant SKUs, 14-day stockout risk, or inventory value..."
+            placeholder="Ask about low-stock parts, 90+ day no-consumption SKUs, 14-day stockout risk, or inventory value..."
             className="flex-1 bg-[#0B0E13] border border-[#283142] rounded-md px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
           />
           <button
@@ -461,7 +502,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
         </form>
 
         <div className="px-3.5 py-2.5 rounded-md bg-[#0B0E13] border border-[#222936] text-[11px] text-slate-400 leading-relaxed">
-          <strong className="text-slate-200">AI Payload Notice:</strong> Using <strong className="text-cyan-300">Ask AI Analyst</strong> sends <code className="font-mono text-slate-300">question</code> and <code className="font-mono text-slate-300">inventorySnapshot</code> (<code className="font-mono text-slate-300">isDemoDataset</code>, <code className="font-mono text-slate-300">shopName</code> [{state.settings.shopName}], <code className="font-mono text-slate-300">province</code> [{state.settings.province}], <code className="font-mono text-slate-300">currency</code> [CAD], <code className="font-mono text-slate-300">summaryMetrics</code> [<code className="font-mono text-slate-300">totalInventoryValueCad</code>, <code className="font-mono text-slate-300">totalActiveSkus</code>, <code className="font-mono text-slate-300">totalUnitsOnHand</code>, <code className="font-mono text-slate-300">lowStockCount</code>, <code className="font-mono text-slate-300">outOfStockCount</code>, <code className="font-mono text-slate-300">slowMovingValueCad</code>], and every active SKU in <code className="font-mono text-slate-300">products</code> ({activeCatalogueCount} SKU(s)) with <code className="font-mono text-slate-300">sku</code>, <code className="font-mono text-slate-300">name</code>, <code className="font-mono text-slate-300">category</code>, <code className="font-mono text-slate-300">onHand</code>, <code className="font-mono text-slate-300">reserved</code>, <code className="font-mono text-slate-300">available</code>, <code className="font-mono text-slate-300">onOrder</code>, <code className="font-mono text-slate-300">minThreshold</code>, <code className="font-mono text-slate-300">reorderPoint</code>, <code className="font-mono text-slate-300">maxStockLevel</code>, <code className="font-mono text-slate-300">purchaseCostCad</code>, <code className="font-mono text-slate-300">valueCad</code>, <code className="font-mono text-slate-300">consumed90d</code>, <code className="font-mono text-slate-300">avgDailyUsage</code>, <code className="font-mono text-slate-300">estDaysRemaining</code>, <code className="font-mono text-slate-300">daysSinceLastMovement</code>, <code className="font-mono text-slate-300">daysSinceLastConsumption</code>, <code className="font-mono text-slate-300">daysDormant</code>, <code className="font-mono text-slate-300">forecastConfidence</code>) to the server-side Gemini AI service. First AI query per browser session requires confirmation (saved in <code className="font-mono text-slate-300">sessionStorage</code> for this browser session). <strong className="text-slate-200">Deterministic Ledger Query</strong> runs locally with zero external transmission.
+          <strong className="text-slate-200">AI Payload Notice:</strong> Using <strong className="text-cyan-300">Ask AI Analyst</strong> sends <code className="font-mono text-slate-300">question</code> and <code className="font-mono text-slate-300">inventorySnapshot</code> (<code className="font-mono text-slate-300">isDemoDataset</code>, <code className="font-mono text-slate-300">shopName</code> [{state.settings.shopName}], <code className="font-mono text-slate-300">province</code> [{state.settings.province}], <code className="font-mono text-slate-300">currency</code> [CAD], <code className="font-mono text-slate-300">summaryMetrics</code> [<code className="font-mono text-slate-300">totalInventoryValueCad</code>, <code className="font-mono text-slate-300">totalActiveSkus</code>, <code className="font-mono text-slate-300">totalUnitsOnHand</code>, <code className="font-mono text-slate-300">lowStockCount</code>, <code className="font-mono text-slate-300">lowCoveredByInboundCount</code>, <code className="font-mono text-slate-300">outOfStockCount</code>, <code className="font-mono text-slate-300">slowMovingValueCad</code>], and every active SKU in <code className="font-mono text-slate-300">products</code> ({activeCatalogueCount} SKU(s)) with <code className="font-mono text-slate-300">sku</code>, <code className="font-mono text-slate-300">name</code>, <code className="font-mono text-slate-300">category</code>, <code className="font-mono text-slate-300">onHand</code>, <code className="font-mono text-slate-300">reserved</code>, <code className="font-mono text-slate-300">available</code>, <code className="font-mono text-slate-300">onOrder</code>, <code className="font-mono text-slate-300">minThreshold</code>, <code className="font-mono text-slate-300">reorderPoint</code>, <code className="font-mono text-slate-300">maxStockLevel</code>, <code className="font-mono text-slate-300">purchaseCostCad</code>, <code className="font-mono text-slate-300">valueCad</code>, <code className="font-mono text-slate-300">consumed90d</code>, <code className="font-mono text-slate-300">observationDays</code>, <code className="font-mono text-slate-300">avgDailyUsage</code>, <code className="font-mono text-slate-300">estDaysRemaining</code>, <code className="font-mono text-slate-300">daysSinceLastMovement</code>, <code className="font-mono text-slate-300">daysSinceLastConsumption</code>, <code className="font-mono text-slate-300">daysDormant</code>, <code className="font-mono text-slate-300">forecastConfidence</code>) to the server-side Gemini AI service. First AI query per browser session requires confirmation (saved in <code className="font-mono text-slate-300">sessionStorage</code> for this browser session). <strong className="text-slate-200">Deterministic Ledger Query</strong> runs locally with zero external transmission.
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -494,7 +535,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
               Confirm External AI Data Transmission (First Query in Session)
             </div>
             <p className="text-slate-200 leading-relaxed">
-              Sending <span className="font-mono text-cyan-300">"{pendingAiQuestion}"</span> to the server-side Gemini AI service transmits <code className="font-mono">question</code> and <code className="font-mono">inventorySnapshot</code>: top-level (<code className="font-mono">isDemoDataset</code>, <code className="font-mono">shopName</code> [{state.settings.shopName}], <code className="font-mono">province</code> [{state.settings.province}], <code className="font-mono">currency</code> [CAD]), <code className="font-mono">summaryMetrics</code> (<code className="font-mono">totalInventoryValueCad</code>, <code className="font-mono">totalActiveSkus</code>, <code className="font-mono">totalUnitsOnHand</code>, <code className="font-mono">lowStockCount</code>, <code className="font-mono">outOfStockCount</code>, <code className="font-mono">slowMovingValueCad</code>), and all {activeCatalogueCount} visible <code className="font-mono">products</code> (<code className="font-mono">sku</code>, <code className="font-mono">name</code>, <code className="font-mono">category</code>, <code className="font-mono">onHand</code>, <code className="font-mono">reserved</code>, <code className="font-mono">available</code>, <code className="font-mono">onOrder</code>, <code className="font-mono">minThreshold</code>, <code className="font-mono">reorderPoint</code>, <code className="font-mono">maxStockLevel</code>, <code className="font-mono">purchaseCostCad</code>, <code className="font-mono">valueCad</code>, <code className="font-mono">consumed90d</code>, <code className="font-mono">avgDailyUsage</code>, <code className="font-mono">estDaysRemaining</code>, <code className="font-mono">daysSinceLastMovement</code>, <code className="font-mono">daysSinceLastConsumption</code>, <code className="font-mono">daysDormant</code>, <code className="font-mono">forecastConfidence</code>). Confirmation applies for this browser session.
+              Sending <span className="font-mono text-cyan-300">"{pendingAiQuestion}"</span> to the server-side Gemini AI service transmits <code className="font-mono">question</code> and <code className="font-mono">inventorySnapshot</code>: top-level (<code className="font-mono">isDemoDataset</code>, <code className="font-mono">shopName</code> [{state.settings.shopName}], <code className="font-mono">province</code> [{state.settings.province}], <code className="font-mono">currency</code> [CAD]), <code className="font-mono">summaryMetrics</code> (<code className="font-mono">totalInventoryValueCad</code>, <code className="font-mono">totalActiveSkus</code>, <code className="font-mono">totalUnitsOnHand</code>, <code className="font-mono">lowStockCount</code>, <code className="font-mono">lowCoveredByInboundCount</code>, <code className="font-mono">outOfStockCount</code>, <code className="font-mono">slowMovingValueCad</code>), and all {activeCatalogueCount} visible <code className="font-mono">products</code> (<code className="font-mono">sku</code>, <code className="font-mono">name</code>, <code className="font-mono">category</code>, <code className="font-mono">onHand</code>, <code className="font-mono">reserved</code>, <code className="font-mono">available</code>, <code className="font-mono">onOrder</code>, <code className="font-mono">minThreshold</code>, <code className="font-mono">reorderPoint</code>, <code className="font-mono">maxStockLevel</code>, <code className="font-mono">purchaseCostCad</code>, <code className="font-mono">valueCad</code>, <code className="font-mono">consumed90d</code>, <code className="font-mono">observationDays</code>, <code className="font-mono">avgDailyUsage</code>, <code className="font-mono">estDaysRemaining</code>, <code className="font-mono">daysSinceLastMovement</code>, <code className="font-mono">daysSinceLastConsumption</code>, <code className="font-mono">daysDormant</code>, <code className="font-mono">forecastConfidence</code>). Confirmation applies for this browser session.
             </p>
             <div className="flex flex-wrap items-center gap-2.5">
               <button
@@ -584,7 +625,7 @@ export const IntelligencePage: React.FC<IntelligencePageProps> = ({ onNavigate }
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-6 gap-y-1.5 text-[11px] text-slate-300 leading-relaxed">
             <div>
               <span className="font-semibold text-cyan-300">Excess Inventory:</span>{' '}
-              On Hand &gt; Max Stock; shows days of cover at 90d ADU, Reserved &amp; On Order. Reorder pause only when cover &gt; 90d or 0 ADU; cover &lt; 45d is informational.
+              On Hand &gt; Max Stock; shows days of cover at observed ADU, Reserved &amp; On Order. Reorder pause only when cover &gt; 90d or 0 ADU; cover &lt; 45d is informational; Preliminary shows unreliable.
             </div>
             <div>
               <span className="font-semibold text-amber-300">Slow-Moving &amp; Dormancy Tiers:</span>{' '}

@@ -51,7 +51,7 @@ const CATEGORIES: (PartCategory | 'ALL')[] = [
   'Replacement Components',
 ];
 
-type AlertTab = 'ALL' | 'Out of Stock' | 'Low Stock' | 'Excess Stock';
+type AlertTab = 'ALL' | 'Out of Stock' | 'Low Stock' | 'Low — covered by inbound' | 'Excess Stock';
 
 export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
   onNavigate,
@@ -133,6 +133,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
   const totalHealthSegmentSum =
     metrics.healthDistribution.healthy +
     metrics.healthDistribution.lowStock +
+    metrics.healthDistribution.lowCoveredByInbound +
     metrics.healthDistribution.outOfStock +
     metrics.healthDistribution.excess;
   const hasDualLowExcess = totalHealthSegmentSum > totalHealthSkus;
@@ -247,7 +248,7 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             </span>
             <AlertTriangle className="w-4 h-4 text-amber-400" />
           </div>
-          <div className="mt-2 flex items-baseline gap-3 font-mono tabular-nums">
+          <div className="mt-2 flex flex-wrap items-baseline gap-2.5 font-mono tabular-nums">
             <button
               type="button"
               onClick={() => onOpenFilteredInventory('Low Stock')}
@@ -256,6 +257,18 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             >
               <span className="text-2xl font-semibold text-amber-400">{metrics.lowStockCount}</span>
               <span className="text-xs text-slate-400">low</span>
+            </button>
+            <span className="text-slate-600">·</span>
+            <button
+              type="button"
+              onClick={() => onOpenFilteredInventory('Low — covered by inbound')}
+              title="Open Low — covered by inbound inventory records"
+              className="inline-flex items-baseline gap-1 hover:underline focus:outline-none"
+            >
+              <span className="text-lg font-semibold text-sky-400">
+                {metrics.lowCoveredByInboundCount}
+              </span>
+              <span className="text-xs text-slate-400">covered</span>
             </button>
             <span className="text-slate-600">·</span>
             <button
@@ -366,6 +379,14 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => onOpenFilteredInventory('Low — covered by inbound')}
+                className="text-sky-400 hover:underline"
+              >
+                Low — covered by inbound: {metrics.healthDistribution.lowCoveredByInbound} (
+                {pct(metrics.healthDistribution.lowCoveredByInbound)}%)
+              </button>
+              <button
+                type="button"
                 onClick={() => onOpenFilteredInventory('Out of Stock')}
                 className="text-rose-400 hover:underline"
               >
@@ -403,6 +424,19 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                 width: `${
                   totalHealthSegmentSum > 0
                     ? (metrics.healthDistribution.lowStock / totalHealthSegmentSum) * 100
+                    : 0
+                }%`,
+              }}
+            />
+            <button
+              type="button"
+              aria-label="Filter Low covered by inbound inventory"
+              onClick={() => onOpenFilteredInventory('Low — covered by inbound')}
+              className="bg-sky-500 hover:bg-sky-400 h-full transition-colors"
+              style={{
+                width: `${
+                  totalHealthSegmentSum > 0
+                    ? (metrics.healthDistribution.lowCoveredByInbound / totalHealthSegmentSum) * 100
                     : 0
                 }%`,
               }}
@@ -461,6 +495,10 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                 { key: 'ALL', label: `All (${alerts.length})` },
                 { key: 'Out of Stock', label: `Out (${metrics.outOfStockCount})` },
                 { key: 'Low Stock', label: `Low (${metrics.lowStockCount})` },
+                {
+                  key: 'Low — covered by inbound',
+                  label: `Low — inbound (${metrics.lowCoveredByInboundCount})`,
+                },
                 { key: 'Excess Stock', label: `Excess (${metrics.excessStockCount})` },
               ] as { key: AlertTab; label: string }[]
             ).map((tab) => (
@@ -489,11 +527,15 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
             {filteredAlerts.map((alert) => {
               const rec = replenishmentMap.get(alert.product.id);
               const hasOrderRec = Boolean(rec && rec.recommendedOrderQty > 0);
-              const badgeColor = (b: 'Out of Stock' | 'Low Stock' | 'Excess Stock') =>
+              const badgeColor = (
+                b: 'Out of Stock' | 'Low Stock' | 'Low — covered by inbound' | 'Excess Stock'
+              ) =>
                 b === 'Out of Stock'
                   ? 'text-rose-400'
                   : b === 'Low Stock'
                   ? 'text-amber-400'
+                  : b === 'Low — covered by inbound'
+                  ? 'text-sky-400'
                   : 'text-cyan-400';
 
               return (
@@ -528,14 +570,18 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         </div>
                         <div>
                           <div className="text-[10px] text-slate-500 font-sans">
-                            {alert.badges.includes('Low Stock') && alert.badges.includes('Excess Stock')
+                            {(alert.badges.includes('Low Stock') ||
+                              alert.badges.includes('Low — covered by inbound')) &&
+                            alert.badges.includes('Excess Stock')
                               ? 'Reorder Point / Max Stock'
                               : alert.alertType === 'Excess Stock'
                               ? 'Max Stock Level'
                               : 'Reorder Point'}
                           </div>
                           <div className="text-slate-200">
-                            {alert.badges.includes('Low Stock') && alert.badges.includes('Excess Stock')
+                            {(alert.badges.includes('Low Stock') ||
+                              alert.badges.includes('Low — covered by inbound')) &&
+                            alert.badges.includes('Excess Stock')
                               ? `${alert.product.reorderPoint} ROP / ${alert.product.maxStockLevel} max`
                               : alert.alertType === 'Excess Stock'
                               ? `${alert.product.maxStockLevel} max`
@@ -604,7 +650,8 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                         Move
                       </button>
                       {alert.badges.includes('Excess Stock') ? (
-                        alert.badges.includes('Low Stock') ? (
+                        alert.badges.includes('Low Stock') ||
+                        alert.badges.includes('Low — covered by inbound') ? (
                           <button
                             type="button"
                             disabled
@@ -614,6 +661,15 @@ export const OverviewDashboardPage: React.FC<OverviewDashboardPageProps> = ({
                             Resolve reservations first
                           </button>
                         ) : null
+                      ) : alert.badges.includes('Low — covered by inbound') ? (
+                        <button
+                          type="button"
+                          disabled
+                          title="Low — covered by inbound"
+                          className="px-2.5 py-1.5 rounded text-xs font-medium border border-sky-500/30 bg-[#0D1117] text-sky-400 cursor-not-allowed inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          Low — covered by inbound
+                        </button>
                       ) : hasOrderRec ? (
                         <button
                           type="button"
